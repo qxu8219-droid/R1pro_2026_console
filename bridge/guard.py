@@ -222,6 +222,16 @@ class Jog:
                 and along >= distance - self.tolerance
                 and along - self.command_fraction * distance >= .5 * self.tolerance)
 
+    def axial_drift(self, distances):
+        # Each stream has its own baseline. A small forward drift can still
+        # use up the remaining margin before the next stable window.
+        boundary = abs(self.fields["mm"]) + self.tolerance
+        for value, initial in zip(distances, self.rest_distances):
+            change = value - initial
+            if abs(change) > .2 or (change > 0 and change >= boundary - value):
+                return True
+        return False
+
     def check_path(self, point, sample, now):
         mm = self.fields["mm"]
         label = f"{'左' if self.side == 'left' else '右'}臂 {self.fields['axis'].upper()}{mm:+d} mm"
@@ -263,17 +273,19 @@ class Jog:
             notices.append(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
                            f"提醒线 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
             self.progress_warned = True
-        return abs(along - abs(mm)), self.leading_at_goal(along), notices
+        paired = 1000 * (pair["point"][self.axis] - self.ee_start[self.axis]) * (1 if mm > 0 else -1)
+        return (along, paired), self.leading_at_goal(along), notices
 
-    def settle_hold(self, bridge, sample, now, error, paired_error, ahead, close, notices, send):
+    def settle_hold(self, bridge, sample, now, distances, ahead, close, notices, send):
         """Latch once, then monitor the real arm independently of the ramp."""
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
         pair = sample["aligned"][self.side]
+        error, paired_error = (abs(value - abs(self.fields["mm"])) for value in distances)
         first = self.hold_pose is None
         if first:
             self.early_hold = ahead
-            self.hold_pose = self.last.copy() if ahead else list(pos)
+            self.hold_pose = self.last.copy() if ahead or distances[0] >= abs(self.fields["mm"]) else list(pos)
             self.hold_started = now
             self.settle_frames = None
             self.settled = self.goal_frames = 0
@@ -289,10 +301,7 @@ class Jog:
             or separation(pair["pos"], self.rest_joints) > .0015
             or math.dist(point, self.rest_point) > .0005
             or math.dist(pair["point"], self.rest_point) > .0005
-            # Slow axial drift can stay below the joint speed threshold
-            # while still crossing the overshoot boundary in the next tick.
-            or (self.early_hold and any(abs(p[self.axis] - self.rest_point[self.axis]) > .0002
-                                        for p in (point, pair["point"]))))
+            or self.axial_drift(distances))
         if elapsed >= 1. and (moving or drifting):
             raise Rejected("保持后仍检测到运动，无法确认停稳")
         if elapsed < .20:
@@ -318,6 +327,7 @@ class Jog:
         if self.settle_frames is None or drifting:
             self.rest_joints = list(pos)
             self.rest_point = point
+            self.rest_distances = distances
             self.settle_frames = frames
             self.rest_since = now
             self.settled = self.goal_frames = 0
@@ -367,7 +377,7 @@ class Jog:
                  and max(map(abs, fb["vel"])) < 0.05)
         notices = []
         if self.axis_goal is not None:
-            error, ahead, notices = self.check_path(ee_position(sample, self.side), sample, now)
+            distances, ahead, notices = self.check_path(ee_position(sample, self.side), sample, now)
             # Never send an extra point if the numerical check stalled after
             # the guard validated this tick, even if the earlier sample was good.
             end = clock()
@@ -377,11 +387,10 @@ class Jog:
             if end >= deadline or end - now > PERIOD or oldest + end - now >= .10:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             pair = sample["aligned"][self.side]
-            paired_error = 1000 * abs(pair["point"][self.axis] - self.axis_goal)
-            close = (close and max(error, paired_error) <= self.tolerance
+            close = (close and all(abs(value - abs(self.fields["mm"])) <= self.tolerance for value in distances)
                      and separation(pair["pos"], self.target) < math.radians(.3))
             if self.hold_pose is not None or ahead or now - self.started > self.duration + .6:
-                return self.settle_hold(bridge, sample, now, error, paired_error, ahead, close, notices, send)
+                return self.settle_hold(bridge, sample, now, distances, ahead, close, notices, send)
             self.command_fraction = scale
         elif now - self.started > self.duration + .6:
             raise Rejected("关节步进超时")
@@ -397,12 +406,17 @@ class Jog:
             frames = (sample["frames"]["arm_" + self.side],)
             if self.axis_goal is not None:
                 frames += (sample["frames"]["ee_" + self.side], self.last_pair)
-            if not close or self.settle_frames is None:
+            if (not close or self.settle_frames is None
+                    or (self.axis_goal is not None and self.axial_drift(distances))):
                 self.settled = 0
                 self.settle_frames = frames
+                if self.axis_goal is not None:
+                    self.rest_distances, self.rest_since = distances, now
             elif all(new > old for new, old in zip(frames, self.settle_frames)):
-                self.settled += 1
+                self.settled = min(3, self.settled + 1)
                 self.settle_frames = frames
+            if self.axis_goal is not None and now - self.rest_since < .16:
+                return False
         return self.settled >= 3
 
     def hold(self, bridge):

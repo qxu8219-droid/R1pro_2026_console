@@ -715,6 +715,50 @@ class GuardTests(unittest.TestCase):
                 break
         self.assert_incomplete()
 
+    def test_early_hold_watches_drift_smaller_than_window_but_larger_than_margin(self):
+        job = self.approaching_ee_goal()
+        anchor = job.last.copy()
+        for i in range(19):
+            along = 4.3 + .1575*i if i <= 8 else 5.56 + .02*(i-8)
+            self.b.fb["arm_right"]["pos"] = [a + .35 * (b-a) for a, b in zip(anchor, job.target)]
+            self.b.fb["arm_right"]["pos"][3] += (along-4.3) * .0015
+            self.b.fb["arm_right"]["vel"][3] = .01125 if i <= 8 else .00143
+            self.b.fb["ee_right"]["pos"][2] = -along/1000
+            self.pulse()
+            self.assertNotIn("ee_step", self.guard.completed)
+        self.assert_released()
+        self.assertIn("越程", self.out[-1]["message"])
+
+    def test_full_ramp_still_monitors_motion_past_three_in_band_frames(self):
+        job = self.approaching_ee_goal("left", "x", 5)
+        for _ in range(55):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"][0] = .005 * job.command_fraction
+            self.pulse()
+            if job.command_fraction == 1:
+                break
+        self.assertEqual(job.command_fraction, 1.)
+        for i, along in enumerate((5.19, 5.38, 5.57, 5.76), 1):
+            self.b.fb["arm_left"]["pos"] = job.target.copy()
+            self.b.fb["arm_left"]["pos"][3] += i * .000285
+            self.b.fb["arm_left"]["vel"][3] = .01357
+            self.b.fb["ee_left"]["pos"][0] = along/1000
+            self.pulse()
+            self.assertNotIn("ee_step", self.guard.completed)
+        self.assert_released()
+        self.assertIn("越程", self.out[-1]["message"])
+
+    def test_near_boundary_but_stationary_feedback_does_not_shrink_tolerance(self):
+        job = self.approaching_ee_goal()
+        self.b.fb["arm_right"]["pos"] = [a + .35 * (b-a) for a, b in zip(job.last, job.target)]
+        for i in range(40):
+            self.b.fb["ee_right"]["pos"][2] = -.0043 if not i else -.00574
+            self.pulse()
+            if self.guard.jog is None:
+                break
+        self.assertTrue(self.guard.enabled)
+        self.assertEqual(self.guard.completed["ee_step"]["status"], "done")
+
     def test_leading_positive_axis_does_not_restart_after_settling_short(self):
         job = self.approaching_ee_goal("left", "x", 5)
         anchor, before = job.last.copy(), len(self.b.sent)
