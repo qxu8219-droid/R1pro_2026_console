@@ -624,6 +624,45 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
         self.ik.solve.assert_not_called()
 
+    def test_last_snapshot_must_still_be_safe_when_reporting_refusal(self):
+        self.arm()
+        self.ik.solve.side_effect = IKPlanRejected("末端求解超时")
+        calls = 0
+
+        def snapshot():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                self.b.fb["chassis"]["vx"] = .08
+            return self.b.sample
+
+        with patch.object(self.b, "snapshot", snapshot):
+            self.command("ee", arm="left", axis="x", mm=1)
+        self.assert_released()
+        self.assertFalse(any(m.get("code") == "plan_rejected" for m in self.out))
+
+    def test_plan_refusal_requires_other_arm_and_torso_in_limits(self):
+        for key in ("torso", "other_arm"):
+            with self.subTest(key=key):
+                self.ik.limits = {"torso": [[-1., 1.]] * 4}
+                self.b.sample["torso"][0] = .9995
+                self.arm()
+
+                def solver(*args):
+                    if key == "torso":
+                        self.b.sample["torso"][0] = 1.0005
+                    else:
+                        self.b.fb["arm_right"]["pos"][1] = .5
+                    raise IKPlanRejected("未收敛")
+
+                self.ik.solve.side_effect = solver
+                self.command("ee", arm="left", axis="x", mm=1)
+                self.assert_released()
+                self.b = FakeROS()
+                self.lock.reset_mock()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+
     def test_unsafe_ik_targets_are_refused(self):
         for goal in [[math.nan] * 7, [0.0] * 7, [0.0] * 6, [math.radians(5.01)] * 7]:
             with self.subTest(goal=goal):
