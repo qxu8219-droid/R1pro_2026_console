@@ -1,0 +1,60 @@
+const {test}=require('node:test')
+const assert=require('node:assert/strict')
+const {simulate,simulated,jointData,motionBusy,toRadians,withinLimits}=require('../src/protocol.ts')
+
+const start=()=>simulate(simulated(),{op:'arm'},0)
+const pulse={op:'pulse',dir:'stop',speed:.03}
+
+test('Joint feedback follows group, range and data expiry',()=>{
+  const s=start()
+  for(const [group,n] of [['left',7],['right',7],['torso',4]]){
+    assert.equal(jointData(s,group).length,n)
+    assert.equal(s.data.joint_limits[group].length,n)
+  }
+  s.data.feedback.arm_right.pos[1]=toRadians(8.8)
+  assert.equal(withinLimits(s,'right',2,1),false)
+  assert.equal(withinLimits(s,'right',2,-1),true)
+  s.data.ros.feedback_age_s.arm_left=.36
+  s.data.ros.feedback_age_s.torso=.35
+  assert.equal(jointData(s,'left'),null)
+  assert.equal(jointData(s,'torso'),null)
+  assert.equal(withinLimits(s,'left',1,1),false)
+  delete s.data.joint_limits.right
+  assert.equal(withinLimits(s,'right',1,1),false)
+})
+
+test('Simulation interpolates a joint and stops without jumping to the goal',()=>{
+  const s=start(), from=jointData(s,'left')[0]
+  let r=simulate(s,{op:'jog',arm:'left',joint:1,delta:5},0)
+  assert.equal(jointData(r,'left')[0],from)
+  r=simulate(r,pulse,r.exercise.duration/2)
+  assert.ok(Math.abs(jointData(r,'left')[0]-from-toRadians(2.5))<1e-6)
+  const held=jointData(r,'left')[0]
+  r=simulate(r,{op:'stop'},900)
+  assert.equal(motionBusy(r),false)
+  assert.equal(jointData(simulate(r,pulse,3000),'left')[0],held)
+})
+
+test('Distance steps respect speed, direction and abort, concurrent pulses cannot override',()=>{
+  let r=simulate(start(),{op:'step',dir:'right',mm:60,speed:.06},0)
+  assert.equal(r.data.step.active,true)
+  const duration=r.exercise.duration
+  r=simulate(r,{op:'pulse',dir:'forward',speed:.1},duration/2)
+  assert.equal(r.data.step.traveled_mm,30)
+  assert.equal(r.data.feedback.chassis.vx,0)
+  assert.equal(r.data.feedback.chassis.vy,-.06)
+  const stopped=simulate(r,{op:'stop'},duration*.6)
+  assert.equal(stopped.data.feedback.chassis.vy,0)
+  assert.equal(motionBusy(stopped),false)
+  r=simulate(r,pulse,duration)
+  assert.equal(r.data.step.traveled_mm,60)
+  assert.equal(motionBusy(r),false)
+})
+
+test('Simulated end-effector move only offsets the selected coordinate, in millimetres',()=>{
+  const s=start()
+  const r=simulate(simulate(s,{op:'ee',axis:'y',arm:'right',mm:-10},0),pulse,2000)
+  assert.equal(r.data.ee_step.status,'done')
+  assert.deepEqual(r.data.feedback.ee_right.pos,[.35,-.27,.91])
+  assert.deepEqual(r.data.feedback.ee_left,s.data.feedback.ee_left)
+})

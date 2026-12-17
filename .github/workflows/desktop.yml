@@ -32,7 +32,7 @@ jobs:
       - run: python -B -m unittest discover -s tests
       - if: runner.os == 'Linux'
         run: |
-          node --test tests/repository.test.cjs tests/transport.test.cjs
+          node --test tests/motion.test.cjs tests/repository.test.cjs tests/transport.test.cjs
           xvfb-run -a npm run test:ui
       - run: npx electron-builder ${{ matrix.target }} --publish never
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

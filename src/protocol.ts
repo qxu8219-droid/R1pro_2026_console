@@ -4,9 +4,18 @@ export type Level = 'info'|'error'|'warn'
 export type Entry = {level:Level, message:string, time:string}
 export type ModelData = {urdf:string, meshes:Record<string,Uint8Array>}
 export type Login = {host:string, username:string, password:string}
-export type Command = {op:'arm'|'stop'} | {op:'pulse',dir:Direction,speed:number} |
-  {op:'jog',arm:Side,joint:number,delta:number} | {op:'grip',arm:Side,delta:number}
+export type Group = Side|'torso'
+export type Axis = 'x'|'y'|'z'
+export type Translation = Exclude<Direction,'turn_left'|'turn_right'|'stop'>
+export type Travel = {op:'step', dir:Translation, mm:number, speed:number}
+export type EndMove = {op:'ee', arm:Side, axis:Axis, mm:number}
+export type JointMove = {op:'jog',arm:Side,joint:number,delta:number}
+type Motion = {active:boolean,status:'idle'|'running'|'done',progress:number}
+type Bounds = [number,number][]
+export type Command = {op:'arm'} | {op:'stop'} | {op:'pulse',dir:Direction,speed:number} |
+  Travel | EndMove | JointMove | {op:'grip',arm:Side,delta:number}
 export type Status = {
+  exercise?:{cmd:Travel|EndMove|JointMove, start:number, duration:number, from:number},
   type:'status', stamp:number, sdk:string, mode:number|null, torso:number[]|null, hdas:number|null,
   enabled:boolean, reason:string,
   data:{
@@ -17,10 +26,15 @@ export type Status = {
       bms:{soc:number,voltage:number,current:number},
       faults:{active:unknown[]},
       chassis:{vx:number,vy:number,wz:number},
-      arm_left:{pos:number[]},arm_right:{pos:number[]},ee_left:{pos:number[]},ee_right:{pos:number[]},
+      arm_left:{pos:number[],vel?:number[]},arm_right:{pos:number[],vel?:number[]},
+      ee_left:{pos:number[],frame:string},ee_right:{pos:number[],frame:string},
       gripper_left:{pos:number,effort:number},gripper_right:{pos:number,effort:number}
     },
-    arm_jog:{active:boolean,status:string}, step:{active:boolean},ee_step:{active:boolean}
+    joint_limits: Partial<Record<Group,Bounds>>,
+    arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number},
+    step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
+    ee_step:Motion & {arm?:Side,mm?:number,axis?:Axis,reason:string},
+    grip:{active:boolean}
   }
 }
 export type Notice = Status | {type:'closed',reason:string} | {type:'event',level:Level,message:string}
@@ -46,33 +60,97 @@ export function fresh(s: Status|null, name:string) {
 export function fmt(v?:number|null,digits=1) {
   return v!=null && Number.isFinite(v) ? v.toFixed(digits) : '—'
 }
+export const degrees=(radians:number)=>radians*180/Math.PI
+export const toRadians=(angle:number)=>angle*Math.PI/180
+export function jointData(s:Status|null, group:Group) {
+  if(!s)return null
+  if(group==='torso'){
+    const age=s.data.ros.feedback_age_s.torso
+    return age!=null&&age>=0&&age<.35?s.torso:null
+  }
+  return fresh(s,'arm_'+group)?s.data.feedback[`arm_${group}`].pos:null
+}
+export function motionBusy(s:Status|null) {
+  return !!s && (s.data.step.active || s.data.ee_step.active || s.data.arm_jog.active || s.data.grip.active)
+}
+export function withinLimits(s:Status|null, side:Side, joint:number, delta:number) {
+  const angle=jointData(s,side)?.[joint-1]
+  const limits=s?.data.joint_limits[side]?.[joint-1]
+  if(!limits||angle==null)return false
+  const next=angle+toRadians(delta)
+  return angle>=limits[0]&&angle<=limits[1]&&next>=limits[0]&&next<=limits[1]
+}
+function idle():Motion {return {active:false,status:'idle',progress:0}}
 export function simulated():Status {
+  const left:Bounds=[[-4.4331467075,1.2915467075],[-.1570467075,3.1241467075],
+    [-2.3387427075,2.3387427075],[-2.0769467075,.3316467075],[-2.3387427075,2.3387427075],
+    [-1.0297447075,1.0297447075],[-1.5533467075,1.5533467075]]
+  const right:Bounds=left.slice()
+  right[1]=[-left[1][1],-left[1][0]]
+  const torso:Bounds=[[-1.1170467075,1.8151467075],[-2.7750467075,2.5132467075],
+    [-1.8151467075,1.5533467075],[-3.0368467075,3.0368467075]]
   return {
     type:'status',stamp:0,sdk:'2.4.0',mode:5,hdas:0,torso:[0.73,-1.8,-1.08,0],enabled:false,reason:'',
     data:{version:'1.0.0',dry_run:true,t:0,state:{mode:'disarmed',brake_engaged:true,has_owner:false,is_owner:false,armed_elapsed_s:null},
-      ros:{online:true,control_ready:true,feedback_age_s:Object.fromEntries(Object.keys(feedbackNames).map((k,i)=>[k,0.005+i*.002]))},
+      ros:{online:true,control_ready:true,feedback_age_s:{torso:.005,...Object.fromEntries(Object.keys(feedbackNames).map((k,i)=>[k,0.005+i*.002]))}},
       feedback:{bms:{soc:78,voltage:51.8,current:6.5},faults:{active:[]},chassis:{vx:0,vy:0,wz:0},
         arm_left:{pos:[0.14,0.45,-0.3,-1.57,0.32,0,0.2]},arm_right:{pos:[-0.14,-0.45,0.3,-1.57,-0.32,0,-0.2]},
-        ee_left:{pos:[0.35,0.26,0.91]},ee_right:{pos:[0.35,-0.26,0.91]},
+        ee_left:{frame:"base_link",pos:[0.35,0.26,0.91]},ee_right:{frame:"base_link",pos:[0.35,-0.26,0.91]},
         gripper_left:{pos:45,effort:0},gripper_right:{pos:65,effort:0}},
-      arm_jog:{active:false,status:'idle'},step:{active:false},ee_step:{active:false}}
+      joint_limits:{left,right,torso},arm_jog:idle(),step:idle(),ee_step:{...idle(),reason:''},grip:{active:false}}
   }
 }
-export function simulate(s:Status,c:Command):Status {
+
+function exerciseFrame(s:Status, now:number) {
+  if(!s.exercise)return
+  const {cmd,start,duration,from}=s.exercise
+  const u=Math.min(1,Math.max(0,(now-start)/duration))
+  const progress=u**4*(35-84*u+70*u*u-20*u**3)
+  const phase:Motion={progress,status:u<1?'running':'done',active:u<1}
+  const f=s.data.feedback
+  if(cmd.op==='jog'){
+    f[`arm_${cmd.arm}`].pos[cmd.joint-1]=from+toRadians(cmd.delta)*progress
+    s.data.arm_jog={...phase,arm:cmd.arm,joint:cmd.joint,delta_deg:cmd.delta}
+  }else if(cmd.op==='ee'){
+    f[`ee_${cmd.arm}`].pos['xyz'.indexOf(cmd.axis)]=from+cmd.mm*progress/1000
+    s.data.ee_step={...phase,arm:cmd.arm,axis:cmd.axis,mm:cmd.mm,reason:''}
+  }else{
+    const v=140*u**3*(1-u)**3*cmd.mm/duration
+    f.chassis={vx:cmd.dir==='forward'?v:cmd.dir==='back'?-v:0,
+      vy:cmd.dir==='left'?v:cmd.dir==='right'?-v:0,wz:0}
+    s.data.step={...phase,dir:cmd.dir,mm:cmd.mm,traveled_mm:cmd.mm*progress}
+  }
+  if(u===1)delete s.exercise
+}
+
+export function simulate(s:Status,c:Command,now=performance.now()):Status {
   const next=structuredClone(s), f=next.data.feedback
-  if(c.op==='arm' || c.op==='stop'){
+  if(c.op==='arm'||c.op==='stop'){
     next.enabled=c.op==='arm'
     next.data.state={mode:next.enabled?'armed':'disarmed',has_owner:next.enabled,is_owner:next.enabled,brake_engaged:!next.enabled,armed_elapsed_s:null}
     f.chassis={vx:0,vy:0,wz:0}
+    delete next.exercise
+    Object.assign(next.data,{arm_jog:idle(),step:idle(),ee_step:{...idle(),reason:''}})
+  }else if(next.enabled&&next.exercise){
+    exerciseFrame(next,now)
   }else if(next.enabled){
     if(c.op==='pulse'){
       const w=angular[speedLevels.indexOf(c.speed)]
       f.chassis={vx:c.dir==='forward'?c.speed:c.dir==='back'?-c.speed:0,vy:c.dir==='left'?c.speed:c.dir==='right'?-c.speed:0,wz:c.dir==='turn_left'?w:c.dir==='turn_right'?-w:0}
-    }else if(c.op==='jog'){
-      f[`arm_${c.arm}`].pos[c.joint-1]+=c.delta*Math.PI/180
     }else if(c.op==='grip'){
       const g=f[`gripper_${c.arm}`]
       g.pos=Math.max(0,Math.min(100,g.pos+c.delta))
+    }else{
+      if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s
+      const d=c.op==='jog'?toRadians(Math.abs(c.delta)):0
+      const duration=c.op==='step'?Math.max(750,2.1875*c.mm/c.speed):
+        c.op==='ee'?Math.max(850,100*Math.abs(c.mm)):
+        1000*Math.max(.7,2.1875*d/.15,Math.sqrt(7.514*d/.5),Math.cbrt(52.5*d/2.5))
+      const from=c.op==='jog'?f[`arm_${c.arm}`].pos[c.joint-1]:
+        c.op==='ee'?f[`ee_${c.arm}`].pos['xyz'.indexOf(c.axis)]:0
+      Object.assign(next.data,{arm_jog:idle(),step:idle(),ee_step:{...idle(),reason:''}})
+      next.exercise={cmd:c,start:now,duration,from}
+      exerciseFrame(next,now)
     }
   }
   return next
