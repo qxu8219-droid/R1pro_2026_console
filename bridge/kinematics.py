@@ -6,6 +6,19 @@ import xml.etree.ElementTree as _ik_xml
 
 
 _IK_LEVER = .30  # metres per radian, for both Jacobian and residual
+_IK_MARGIN = math.radians(.5)
+_IK_SOFT_LIMIT = math.radians(15)
+_IK_MAX_CHANGE = math.radians(5)
+
+
+class IKPlanRejected(ValueError):
+    """A valid incremental target could not be planned. Feedback errors stay fatal."""
+
+
+def _ik_check_time(started):
+    now = time.monotonic()
+    if now >= started + .012:
+        raise IKPlanRejected(f"末端求解超时（实测 {(now - started) * 1000:.2f} ms，限时 12 ms）")
 
 
 def _ik_vector(text):
@@ -86,7 +99,7 @@ class _IKChain:
     """Fold fixed links into each joint origin and precompute Rodrigues terms."""
     def __init__(self, np, segments):
         self.np = np
-        self.joints = []
+        joints = []
         p, r = np.zeros(3), np.eye(3)
         for xyz, rpy, axis in segments:
             p += r @ np.array(xyz)
@@ -99,23 +112,47 @@ class _IKChain:
             if axis is not None:
                 x, y, z = axis
                 k = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-                self.joints.append((p, r, r @ np.array(axis), r @ k, r @ k @ k))
+                joints.append((p, r, r @ np.array(axis), r @ k, r @ k @ k))
                 p, r = np.zeros(3), np.eye(3)
-        self.tip_p, self.tip_r = p, r
+        offsets, bases, axes, sin_terms, cos_terms = zip(*joints)
+        self.offsets = np.array((*offsets, p))[:, :, None]
+        self.axes = np.array(axes)[:, :, None]
+        self.bases = np.array(bases)
+        self.sin_terms = np.array(sin_terms)
+        self.cos_terms = np.array(cos_terms)
+        self.tip_r = r
+        self.identity = np.eye(3)
+
+    def _frames(self, q):
+        # Batch the independent 3x3 operations, leaving only the rotation
+        # prefix products in joint order. Scratch space belongs to this call.
+        np = self.np
+        angles = np.asarray(q)[:, None, None]
+        local = self.bases + np.sin(angles) * self.sin_terms + (1 - np.cos(angles)) * self.cos_terms
+        frames = np.empty((len(q) + 1, 3, 3))
+        frames[0] = self.identity
+        for i, rotation in enumerate(local):
+            frames[i + 1] = frames[i] @ rotation
+        return frames
+
+    def rotation(self, q):
+        return self._frames(q)[-1] @ self.tip_r
 
     def forward(self, q):
-        np = self.np
-        p, r = np.zeros(3), np.eye(3)
-        origins = np.empty((len(q), 3))
-        axes = np.empty_like(origins)
-        for i, (t, base, axis, k, k2) in enumerate(self.joints):
-            p += r @ t
-            origins[i], axes[i] = p, r @ axis
-            r = r @ (base + math.sin(q[i]) * k + (1 - math.cos(q[i])) * k2)
-        tip = p + r @ self.tip_p
-        # Geometric Jacobian expressed in this chain's parent frame.
-        jacobian = np.vstack((np.cross(axes, tip - origins).T, _IK_LEVER * axes.T))
-        return tip, r @ self.tip_r, jacobian
+        frames = self._frames(q)
+        origins = (frames @ self.offsets)[:, :, 0].cumsum(axis=0)
+        tip = origins[-1]
+        axes = (frames[:-1] @ self.axes)[:, :, 0].T
+        # Each linear column is axis × (tip - origin). Avoid general-purpose
+        # moveaxis and stacking for seven fixed-size cross products.
+        x, y, z = axes
+        dx, dy, dz = (tip - origins[:-1]).T
+        jacobian = self.np.empty((6, len(q)))
+        jacobian[0] = y * dz - z * dy
+        jacobian[1] = z * dx - x * dz
+        jacobian[2] = x * dy - y * dx
+        jacobian[3:] = _IK_LEVER * axes
+        return tip, frames[-1] @ self.tip_r, jacobian
 
 
 class ArmKinematics:
@@ -134,6 +171,8 @@ class ArmKinematics:
             return
         self._np = np
         self._chains = {key: _IKChain(np, segments) for key, segments in chains.items()}
+        self._bounds = {key: np.array(bounds).T for key, bounds in self.limits.items()}
+        self._identity = np.eye(3)
         try:
             # Pay first-call LAPACK costs before the heartbeat loop starts.
             _, _, jac = self._chains["left"].forward([0.] * 7)
@@ -158,46 +197,51 @@ class ArmKinematics:
                 or type(axis) is not str or axis not in ("x", "y", "z")
                 or type(mm) is not int or not 1 <= abs(mm) <= 20):
             raise ValueError("末端步进参数无效")
-        deadline = time.monotonic() + .012
+        started = time.monotonic()
         np = self._np
         start = self._feedback(side, current)
-        delta = np.eye(3)["xyz".index(axis)] * (mm / 1000.)
         # Keep torso and orientation fixed. Map base_link vectors into torso_link4.
-        if torso is not None:
-            _, rotation, _ = self._chains["torso"].forward(self._feedback("torso", torso))
-            delta = rotation.T @ delta
+        rotation = (self._identity if torso is None
+                    else self._chains["torso"].rotation(self._feedback("torso", torso)))
+        delta = rotation["xyz".index(axis)] * (mm / 1000.)
         chain = self._chains[side]
-        lo, hi = np.array(self.limits[side]).T
+        lo, hi = self._bounds[side]
         q = start.copy()
+        error = np.empty(6)
         for iteration in range(8):
-            if time.monotonic() >= deadline:
-                raise ValueError("末端求解超时")
+            _ik_check_time(started)
             clearance = np.minimum(q - lo, hi - q)
-            if clearance.min() < math.radians(.5):
-                raise ValueError("机械臂关节过于接近限位")
+            if clearance.min() < _IK_MARGIN:
+                raise IKPlanRejected("机械臂关节过于接近限位")
             p, r, jac = chain.forward(q)
             if not iteration:
                 target, attitude = p + delta, r
             # Minimise motion of joints near a limit using a weighted damped
             # pseudoinverse. The redundant axis is free to share the motion.
-            weights = np.clip(clearance / math.radians(15), .1, 1.)
+            weights = np.maximum(.1, np.minimum(1., clearance / _IK_SOFT_LIMIT))
             try:
                 u, s, vt = np.linalg.svd(jac * weights, full_matrices=False)
             except np.linalg.LinAlgError as exc:
                 raise ValueError("末端求解失败") from exc
+            if not (np.isfinite(s).all() and np.isfinite(u).all() and np.isfinite(vt).all()):
+                raise ValueError("末端求解数值异常")
+            _ik_check_time(started)
             if s[-1] < .006 or s[0] > 150 * s[-1]:
-                raise ValueError("机械臂接近奇异位形或关节限位")
-            dp = target - p
+                raise IKPlanRejected("机械臂接近奇异位形或关节限位")
+            error[:3] = target - p
             diff = attitude @ r.T
             skew = (diff - diff.T) * .5
-            dr = np.array([skew[2, 1], skew[0, 2], skew[1, 0]])
-            if np.linalg.norm(dp) <= 2e-5 and np.linalg.norm(dr) <= 5e-5:
-                if time.monotonic() >= deadline:
-                    raise ValueError("末端求解超时")
-                return q.tolist()
-            error = np.concatenate((dp, _IK_LEVER * dr))
+            error[3:] = skew[2, 1], skew[0, 2], skew[1, 0]
+            if math.hypot(*error[:3]) <= 2e-5 and math.hypot(*error[3:]) <= 5e-5:
+                result = q.tolist()
+                _ik_check_time(started)
+                return result
+            error[3:] *= _IK_LEVER
             step = weights * (vt.T @ ((s / (s*s + .002**2)) * (u.T @ error)))
             q += step / max(1., abs(step).max() / .045)
-            if not np.isfinite(q).all() or abs(q - start).max() > math.radians(5):
-                raise ValueError("末端步进所需关节变化超过 5°，请减小步长")
-        raise ValueError("末端目标不可达或求解未收敛")
+            if not np.isfinite(q).all():
+                raise ValueError("末端求解数值异常")
+            if abs(q - start).max() > _IK_MAX_CHANGE:
+                raise IKPlanRejected("末端步进所需关节变化超过 5°，请减小步长")
+        _ik_check_time(started)
+        raise IKPlanRejected("末端目标不可达或求解未收敛")

@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from bridge.kinematics import ArmKinematics
+from bridge.kinematics import ArmKinematics, IKPlanRejected
 
 try:
     import numpy as np
@@ -75,8 +75,9 @@ class ModelTests(unittest.TestCase):
             solver = ArmKinematics()
         self.assertTrue(solver.reason)
         self.assertEqual(solver.limits, {})
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             solver.solve("left", START, "x", 1)
+        self.assertIs(type(caught.exception), ValueError)
 
     def test_limits_survive_missing_numpy(self):
         with patch.dict(sys.modules, {"numpy": None}):
@@ -84,8 +85,9 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(solver.reason)
         self.assertEqual(solver.limits["right"], [[-2.7, 2.8]] * 7)
         self.assertEqual(solver.limits["torso"], [[-2.7, 2.8]] * 4)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             solver.solve("right", START, "x", 2)
+        self.assertIs(type(caught.exception), ValueError)
 
     def test_corrupt_model_is_not_used(self):
         xml = fixture()
@@ -147,28 +149,47 @@ class SolveTests(unittest.TestCase):
             ("left", [True] * 7, "y", 3), ("right", [99] * 7, "y", 4),
             *(("left", START, "z", step) for step in (True, 0, -21, 21, 1.2, "2")),
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 self.solver.solve(side, q, axis, mm)
+            self.assertIs(type(caught.exception), ValueError)
         for torso in ([], [0.] * 3, [True] * 4, [99.] * 4, [math.nan] * 4):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as caught:
                 self.solver.solve("left", START, "x", 1, torso)
+            self.assertIs(type(caught.exception), ValueError)
 
     def test_singular_or_near_limit_start(self):
+        self.assertTrue(issubclass(IKPlanRejected, ValueError))
         for q in ([0.] * 7, [-2.699, *START[1:]], [*START[:-1], 2.799]):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(IKPlanRejected):
                 self.solver.solve("left", q, "x", 1)
+
+    def test_out_of_bounds_feedback_and_numeric_faults_are_not_plan_rejections(self):
+        with self.assertRaises(ValueError) as caught:
+            self.solver.solve("left", [-2.701, *START[1:]], "x", 1)
+        self.assertIs(type(caught.exception), ValueError)
+        with patch.object(np.linalg, "svd", side_effect=np.linalg.LinAlgError):
+            with self.assertRaises(ValueError) as caught:
+                self.solver.solve("left", START, "x", 1)
+            self.assertIs(type(caught.exception), ValueError)
+        for bad in (math.nan, math.inf):
+            u, s, vt = np.eye(6), np.ones(6), np.eye(6, 7)
+            s[0] = bad
+            with patch.object(np.linalg, "svd", return_value=(u, s, vt)):
+                with self.assertRaises(ValueError) as caught:
+                    self.solver.solve("left", START, "x", 1)
+                self.assertIs(type(caught.exception), ValueError)
 
     def test_unreachable_and_large_joint_step(self):
         # Nearly straight elbow, requiring a large bend to shorten the reach.
         q = [0., 0., 0., -.25, 0., 0., 0.]
         for mm in (20, -20):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(IKPlanRejected, "超过 5°"):
                 self.solver.solve("left", q, "z", mm)
 
     def test_goal_must_respect_limit_margin(self):
         solver = load(fixture().replace('lower="-2.7"', 'lower="-1.40"'))
         self.assertEqual(solver.reason, "")
-        with self.assertRaisesRegex(ValueError, "限位"):
+        with self.assertRaisesRegex(IKPlanRejected, "限位"):
             solver.solve("left", START, "z", 20)
 
     def test_redundancy_spares_joint_near_soft_limit(self):
@@ -186,14 +207,27 @@ class SolveTests(unittest.TestCase):
     def test_iteration_cap_on_stalled_model(self):
         chain = self.solver._chains["left"]
         with patch.object(chain, "forward", return_value=chain.forward(START)) as fk:
-            with self.assertRaisesRegex(ValueError, "未收敛"):
+            with self.assertRaisesRegex(IKPlanRejected, "未收敛"):
                 self.solver.solve("left", START, "x", 1)
             self.assertEqual(fk.call_count, 8)
 
     def test_no_late_result_on_scheduler_stall(self):
-        with patch("bridge.kinematics.time.monotonic", side_effect=[0., 1.]):
-            with self.assertRaisesRegex(ValueError, "超时"):
+        with patch("bridge.kinematics.time.monotonic", side_effect=[0., .01234]):
+            with self.assertRaisesRegex(IKPlanRejected, r"超时.*12\.34 ms"):
                 self.solver.solve("left", START, "x", 1)
+
+    def test_late_svd_refuses_even_a_converged_result(self):
+        svd = np.linalg.svd
+        with patch("bridge.kinematics.time.monotonic", return_value=0.) as clock:
+            def delayed(*args, **kwargs):
+                result = svd(*args, **kwargs)
+                if call.call_count == 2:
+                    clock.return_value = .012
+                return result
+
+            with patch.object(np.linalg, "svd", side_effect=delayed) as call:
+                with self.assertRaisesRegex(IKPlanRejected, r"超时.*12\.00 ms"):
+                    self.solver.solve("left", START, "x", 1)
 
 
 if __name__ == "__main__":
