@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useRef,useState} from 'react'
+import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, Power, Unplug, X, Terminal, LoaderCircle} from 'lucide-react'
 import {Viewport} from './Viewport'
@@ -10,6 +10,7 @@ import './style.css'
 import './motion.css'
 
 const tabs=[['操控台',Gamepad2],['设备诊断',Activity],['操作记录',ClipboardList]] as const
+type Alert = {toast?:string, cause?:string, brakeWarning?:string, fault?:boolean}
 function App(){
   const [page,setPage]=useState(0)
   const [dialog,setDialog]=useState<'login'|'arm'|null>(null)
@@ -24,16 +25,14 @@ function App(){
   const [distance,setDistance]=useState(false)
   const waiting=useRef<Command['op']|null>(null)
   const awaitingReadOnly=useRef(false)
-  const faultReported=useRef(false)
   const [loading,setLoading]=useState(false)
   const [speed,setSpeed]=useState(.03)
   const [dir,setDir]=useState<Direction>('stop')
   const [busy,setBusy]=useState(false)
   const [pending,setPending]=useState(false)
   const [entries,setEntries]=useState<Entry[]>([])
-  const [toast,setToast]=useState('')
-  const [cause,setCause]=useState('')
-  const [brakeWarning,setBrakeWarning]=useState('')
+  const [alert,setAlert]=useState<Alert|null>(null)
+  const {toast,cause,brakeWarning}=alert??{}
   const latest=useRef<Status|null>(null), demo=useRef(false), armed=useRef(false), requested=useRef(false)
   const held=useRef({id:'',dir:'stop' as Direction})
   const rate=useRef(.03)
@@ -48,15 +47,20 @@ function App(){
   const log=useCallback((message:string,level:Level='info')=>{
     const entry={message:(demo.current?'[模拟] ':'')+message,time:new Date().toLocaleTimeString('zh-CN',{hour12:false}),level}
     setEntries(items=>[entry,...items].slice(0,300))
-    if(level!=='info')setToast(message)
+    if(level!=='info')setAlert(prev=>prev?.cause||prev?.brakeWarning?prev:{toast:message})
   },[])
   const report=useCallback((txt:string)=>log(txt,'error'),[log])
-  const clearNotice=useCallback(()=>{
-    faultReported.current=false
-    setToast('')
-    setCause('')
-    setBrakeWarning('')
+  const clearNotice=useCallback(()=>setAlert(null),[])
+  const showCause=useCallback((reason:string,fault=false)=>{
+    setAlert(prev=>prev?.fault?prev:{cause:reason,brakeWarning:prev?.brakeWarning,fault})
   },[])
+  useLayoutEffect(()=>{
+    if(!alert)return
+    // A repeated warning starts a new display period. Status updates, log
+    // entries and warnings hidden behind a safety fault never extend it.
+    const timer=window.setTimeout(()=>setAlert(current=>current===alert?null:current),5000)
+    return ()=>clearTimeout(timer)
+  },[alert])
   const clearWaiting=useCallback(()=>{
     waiting.current=null
     clearTimeout(busyTimer.current)
@@ -114,12 +118,12 @@ function App(){
     if(active){
       if(!demo.current){
         suspend()
-        setCause(reason)
+        showCause(reason)
       }
       if(!sentByDesktop)send({op:'stop'})
       log(reason+'，已请求停控并释放本机控制')
     }
-  },[clearWaiting,log,send,suspend])
+  },[clearWaiting,log,send,showCause,suspend])
   const go=useCallback((next:number)=>{
     if(next!==0)stop('离开操控台')
     setPage(next)
@@ -155,7 +159,7 @@ function App(){
       const message='界面超过 550 ms 未收到状态反馈，请现场确认停车'
       if(armed.current||requested.current)stop(message)
       else suspend()
-      if(!faultReported.current)setCause(message)
+      showCause(message)
       log(message,'warn')
     }
     const remove=window.robot?.listen(msg=>{
@@ -164,7 +168,7 @@ function App(){
         clearTimeout(pendingTimer.current)
         accept(null);resetControls();setLink('offline');setPending(false);requested.current=false;setDialog(null)
         const detail=msg.reason||'已断开连接'
-        if(msg.reason)setCause(prev=>prev?prev+' · '+detail:detail)
+        if(msg.reason)setAlert(prev=>({...prev,cause:prev?.cause?prev.cause+' · '+detail:detail}))
         log(detail,msg.reason?'error':'info')
       }else if(msg.type==='status'){
         checkFeedback()
@@ -176,18 +180,17 @@ function App(){
         if(msg.level==='warn'&&msg.code==='plan_rejected'&&waiting.current==='ee'){
           // Only a definitive "never started" response releases this wait.
           clearWaiting()
-          setCause(msg.message)
+          showCause(msg.message)
         }else if(msg.level==='warn'&&msg.code==='native_stop'){
           stop(msg.message,true)
           return
         }else if(msg.level==='warn'&&msg.code==='stop_unconfirmed'){
           // Preserve the hardware warning alongside the guard's original fault.
           stop('停控结果待现场确认',true)
-          setBrakeWarning(msg.message)
+          setAlert(prev=>({...prev,brakeWarning:msg.message}))
         }else if(msg.level==='error'){
           stop(msg.message)
-          if(!faultReported.current)setCause(msg.message)
-          faultReported.current=true
+          showCause(msg.message,true)
         }
         log(msg.message,msg.level)
       }
@@ -208,7 +211,7 @@ function App(){
       document.removeEventListener('visibilitychange',hidden)
       window.removeEventListener('pagehide',leave)
     }
-  },[accept,pulse,stop,log,report,resetControls,clearWaiting,suspend])
+  },[accept,pulse,stop,log,report,resetControls,clearWaiting,showCause,suspend])
   useEffect(()=>{
     function keydown(e:KeyboardEvent){
       if(e.key==='Escape'){stop('按下 Esc');return}
@@ -221,11 +224,6 @@ function App(){
     window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup)
     return ()=>{window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup)}
   },[press,release,dialog,stop])
-  useEffect(()=>{
-    if(!toast)return
-    const t=setTimeout(()=>setToast(''),5500)
-    return ()=>clearTimeout(t)
-  },[toast])
   function login(opts:Login){
     setDialog(null)
     if(!window.robot){report('请在 R1 Console 桌面应用中连接真机');return}

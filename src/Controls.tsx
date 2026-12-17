@@ -32,13 +32,15 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
   const {step,arm_jog:jog,ee_step:ee}=s.data
   const current=tool==='底盘'&&distance?step:tool==='机械臂'&&side===jog.arm?jog:
     tool==='末端'&&side===ee.arm?ee:null
-  if(!current||(!current.active&&current.status!=='done'))return null
+  if(!current||current.status==='idle')return null
   const amount=Math.round(current.progress*100)
+  const result=current.status==='holding'?'等待停稳':current.status==='incomplete'?'未到位':
+    current.active?amount+'%':current===ee?'轴向到位':'已完成'
   const label=current===step?`${directionNames[step.dir!]} · 估算 ${fmt(step.traveled_mm)} / ${step.mm} mm`:
     current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jog.delta_deg}°`:
     `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
   return <div className="motion-progress">
-    <span>{label}</span><strong>{current.active?amount+'%':current===ee?'轴向到位':'已完成'}</strong>
+    <span>{label}</span><strong>{result}</strong>
     {current===ee&&ee.lateral_mm!=null&&<span className="offset-reading">侧偏 {fmt(ee.lateral_mm,2)} mm</span>}
     {current.active&&<progress aria-label="动作进度" value={amount} max="100"/>}
   </div>
@@ -68,7 +70,7 @@ function EndEffector({s,side,canMove,onStep,disabled}:{
         <strong>{axis.toUpperCase()}</strong>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,1)}><Plus/>{positive}</button>
       </div>)}</div>
-    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'侧偏仅提示，不会自动停控。请观察整条手臂的运动范围。')}</p>
+    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'侧偏和进度偏差仅提醒。未到位时不自动补走，请观察整条手臂。')}</p>
   </div>
 }
 
