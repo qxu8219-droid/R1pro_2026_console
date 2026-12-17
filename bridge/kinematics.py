@@ -177,7 +177,7 @@ class ArmKinematics:
             # Pay first-call LAPACK costs before the heartbeat loop starts.
             _, _, jac = self._chains["left"].forward([0.] * 7)
             np.linalg.svd(jac, full_matrices=False)
-        except np.linalg.LinAlgError:
+        except (np.linalg.LinAlgError, FloatingPointError):
             self.reason = "末端步进计算库初始化失败"
             return
         self.reason = ""
@@ -221,7 +221,7 @@ class ArmKinematics:
             weights = np.maximum(.1, np.minimum(1., clearance / _IK_SOFT_LIMIT))
             try:
                 u, s, vt = np.linalg.svd(jac * weights, full_matrices=False)
-            except np.linalg.LinAlgError as exc:
+            except (np.linalg.LinAlgError, FloatingPointError) as exc:
                 raise ValueError("末端求解失败") from exc
             if not (np.isfinite(s).all() and np.isfinite(u).all() and np.isfinite(vt).all()):
                 raise ValueError("末端求解数值异常")

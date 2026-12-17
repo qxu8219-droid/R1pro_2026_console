@@ -167,10 +167,11 @@ class SolveTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.solver.solve("left", [-2.701, *START[1:]], "x", 1)
         self.assertIs(type(caught.exception), ValueError)
-        with patch.object(np.linalg, "svd", side_effect=np.linalg.LinAlgError):
-            with self.assertRaises(ValueError) as caught:
-                self.solver.solve("left", START, "x", 1)
-            self.assertIs(type(caught.exception), ValueError)
+        for issue in (np.linalg.LinAlgError, FloatingPointError):
+            with patch.object(np.linalg, "svd", side_effect=issue):
+                with self.assertRaises(ValueError) as caught:
+                    self.solver.solve("left", START, "x", 1)
+                self.assertIs(type(caught.exception), ValueError)
         for bad in (math.nan, math.inf):
             u, s, vt = np.eye(6), np.ones(6), np.eye(6, 7)
             s[0] = bad

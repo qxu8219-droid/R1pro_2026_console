@@ -2,9 +2,10 @@
 from collections import deque
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bridge.ros import Bridge
+from bridge import guard
 
 
 class InterlockTests(unittest.TestCase):
@@ -40,3 +41,18 @@ class InterlockTests(unittest.TestCase):
         b._receive("ee_right", float, "bad")
         b._receive("ee_right", float, 1.)
         self.assertIn("ee_right", b.snapshot()["epoch_reason"])
+
+    def test_only_robot_entrypoint_shortens_interpreter_time_slice(self):
+        # Normal imports must not change the test runner or other desktop tools.
+        with (patch("sys.setswitchinterval") as change,
+              patch("sys.getswitchinterval", return_value=.005),
+              patch.object(guard, "Bridge", create=True) as bridge,
+              patch.object(guard, "Guard"), patch.object(guard, "run"),
+              patch.object(guard, "read_text", return_value=""),
+              patch("signal.signal"), patch("os.set_blocking")):
+            def start_observer():
+                change.assert_called_once_with(.0005)
+                return Mock()
+            bridge.side_effect = start_observer
+            guard.main()
+            change.assert_called_once_with(.0005)

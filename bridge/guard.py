@@ -7,10 +7,11 @@ import re
 import select
 import signal
 import socket
+import sys
 import time
 
 if __package__:
-    from .kinematics import ArmKinematics
+    from .kinematics import ArmKinematics, IKPlanRejected
     from .step import DistanceStep
 
 
@@ -300,7 +301,8 @@ class Guard:
                 self.lock.close()
                 self.lock = None
         if failed:
-            self.send(event("warn", "停车指令发送不完整，请立即现场确认"))
+            self.send(dict(type="event", level="warn", code="stop_unconfirmed",
+                           message="停车指令发送不完整，请立即现场确认"))
         else:
             self.send(event("info", "已退出控制，请现场确认制动"))
 
@@ -375,6 +377,9 @@ class Guard:
         if not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.10:
             raise Rejected("机械臂仍在运动或速度反馈缺失")
         start, torso = list(fb["pos"]), list(sample["torso"])
+        limits = arm_limits(side, self.ik.limits)
+        if not all(lo <= q <= hi for q, (lo, hi) in zip(start, limits)):
+            raise Rejected("机械臂反馈超出关节限位")
         ee_start = None
         if cmd["op"] == "jog":
             joint, delta = cmd.get("joint"), cmd.get("delta")
@@ -391,8 +396,11 @@ class Guard:
             if self.ik.reason:
                 raise Rejected(self.ik.reason)
             ee_start = ee_position(sample, side)
+            refused = None
             try:
                 target = self.ik.solve(side, start.copy(), axis, mm, torso.copy())
+            except IKPlanRejected as exc:
+                refused = str(exc)
             except ValueError as exc:
                 raise Rejected(str(exc)) from exc
             # Solving may span multiple feedback callbacks. Revalidate the
@@ -403,15 +411,24 @@ class Guard:
             self.check_arm(fresh, side)
             current = fresh["data"]["feedback"]["arm_" + side]
             if end - now > PERIOD or end >= expires:
-                raise Rejected("末端求解超时")
+                raise Rejected(f"末端请求超时（求解与复核 {(end-now)*1000:.2f} ms）")
             if (not stationary(fresh["data"]["feedback"]) or not vector(current.get("vel"), 7)
+                    or not all(lo <= q <= hi for q, (lo, hi) in zip(current["pos"], limits))
                     or max(map(abs, current["vel"])) > .10 or separation(start, current["pos"]) > .0015
                     or separation(torso, fresh["torso"]) > .0015
                     or math.dist(ee_start, ee_position(fresh, side)) > .0005):
                 raise Rejected("末端求解期间机器人姿态发生变化")
+            if refused is not None:
+                # No motion has started. Only a healthy, stationary session can
+                # reject one target without releasing control. No implicit retry.
+                reason = readiness(fresh, False)
+                if reason:
+                    raise Rejected(reason)
+                return dict(type="event", level="warn", code="plan_rejected",
+                            message=f"末端请求未执行 · {refused}")
             fields = dict(arm=side, axis=axis, mm=mm)
             now = end
-        self.jog = Jog(side, start, target, arm_limits(side, self.ik.limits), torso, now, fields, ee_start)
+        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start)
 
     def command(self, cmd, sample, now):
         if not isinstance(cmd, dict):
@@ -473,7 +490,9 @@ class Guard:
         if side not in ("left", "right"):
             raise Rejected("无效的机械臂或夹爪指令")
         if op in ("jog", "ee"):
-            self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
+            refusal = self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
+            if refusal is not None:
+                return refusal
             self.send(event("info", "开始关节步进" if op == "jog" else "开始末端位移"))
         elif op == "grip" and type(delta) is int and abs(delta) in (2, 5, 10):
             pos = fb["gripper_" + side]["pos"]
@@ -539,14 +558,19 @@ class Guard:
     def tick(self, commands=()):
         try:
             sample = self.bridge.snapshot()
+            refusal = None
             for cmd in commands:
-                self.command(cmd, sample, self.clock())
+                refusal = self.command(cmd, sample, self.clock())
+                if refusal is not None:
+                    break  # Discard any batched follow-up. run() prioritizes stop.
             if commands:
                 sample = self.bridge.snapshot()
             if self.lock:
                 self.control(sample)
             if self.clock() >= self.next_report:
                 self.report(sample, self.clock())
+            if refusal is not None:
+                self.send(refusal)
         except Rejected as exc:
             releasing = self.lock is not None
             self.stop()
@@ -582,6 +606,10 @@ def run(guard):
 
 
 def main():
+    # The ROS callbacks and the IK solver share this dedicated interpreter.
+    # Shorten GIL handoff delays without changing the 12 ms planning deadline
+    # or the independent motion loop and heartbeat watchdogs.
+    sys.setswitchinterval(min(sys.getswitchinterval(), .0005))
     os.set_blocking(1, False)
     bridge = Bridge()
     guard = Guard(bridge, read_text("/opt/galaxea/body/ROBOT_NAME"),

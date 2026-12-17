@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from bridge import guard
 from bridge.step import DistanceStep
+from bridge.kinematics import IKPlanRejected
 
 
 class FakeROS:
@@ -419,6 +420,7 @@ class GuardTests(unittest.TestCase):
             self.pulse()
         self.assert_released()
         self.assertEqual(self.out[-1]["level"], "warn")
+        self.assertEqual(self.out[-1].get("code"), "stop_unconfirmed")
 
     def test_septic_trajectory_bounds_and_common_progress(self):
         self.arm()
@@ -544,6 +546,83 @@ class GuardTests(unittest.TestCase):
         self.command("ee", arm="left", axis="z", mm=5)
         self.assert_released()
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_recoverable_ik_refusal_does_not_revoke_a_healthy_idle_session(self):
+        self.arm()
+        deadline = self.guard.pulse_deadline
+
+        def timed_out(*args):
+            self.b.advance(.013)
+            raise IKPlanRejected("末端求解超时（实测 13 ms）")
+
+        self.ik.solve.side_effect = timed_out
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(self.b.opened)
+        self.assertEqual(self.guard.pulse_deadline, deadline)
+        self.assertEqual(self.out[-1].get("code"), "plan_rejected")
+        self.assertEqual(self.out[-1]["level"], "warn")
+        self.assertIn("13 ms", self.out[-1]["message"])
+        self.assertFalse(any(m[0] == "arm" or m == ("brake", True) for m in self.b.sent))
+        self.pulse()
+        self.assertIsNone(self.guard.jog)
+        self.assertEqual(self.ik.solve.call_count, 1)  # Never auto-retry.
+        self.ik.solve.side_effect = None
+        self.command("ee", arm="left", axis="z", mm=2)
+        self.assertTrue(self.out[-1]["data"]["ee_step"]["active"])
+
+    def test_plan_refusal_does_not_extend_the_watchdog_or_skip_control(self):
+        self.arm()
+        self.ik.solve.side_effect = IKPlanRejected("机械臂接近奇异位形")
+        for _ in range(16):
+            self.b.advance(.02)
+            self.command("ee", arm="right", axis="y", mm=2)
+            self.assertTrue(self.guard.enabled)
+        self.assertGreater(len([m for m in self.b.sent if m[0] == "drive"]), 10)
+        self.b.advance(.04)
+        self.guard.tick()
+        self.assert_released()
+        self.assertIn("心跳", self.out[-1]["message"])
+
+    def test_protective_stops_override_plan_refusal(self):
+        for fault in ("epoch", "motion", "stale", "subscriber", "overrun", "late_goal"):
+            with self.subTest(fault=fault):
+                self.arm()
+
+                def changed(*args):
+                    if fault == "epoch":
+                        self.b.sample["epoch"] += 1
+                    elif fault == "motion":
+                        self.b.fb["chassis"]["vx"] = .08
+                    elif fault == "stale":
+                        self.b.ros["feedback_age_s"]["ee_left"] = .11
+                    elif fault == "subscriber":
+                        self.b.matched = False
+                    elif fault == "late_goal":
+                        self.b.fb["arm_left"]["pos"][3] += .003
+                    else:
+                        self.b.advance(.12)
+                    raise IKPlanRejected("目标不可达")
+
+                self.ik.solve.side_effect = changed
+                self.command("ee", arm="left", axis="y", mm=5)
+                self.assert_released()
+                self.assertEqual(self.out[-1]["level"], "error")
+                self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+                self.assertFalse(any(m.get("code") == "plan_rejected" for m in self.out))
+                self.b = FakeROS()
+                self.out.clear()
+                self.lock.reset_mock()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+
+    def test_planning_refusal_is_fatal_if_measured_joint_outside_console_limit(self):
+        self.arm()
+        self.b.fb["arm_left"]["pos"][1] = -.2
+        self.ik.solve.side_effect = IKPlanRejected("机械臂接近奇异位形")
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.assert_released()
+        self.ik.solve.assert_not_called()
 
     def test_unsafe_ik_targets_are_refused(self):
         for goal in [[math.nan] * 7, [0.0] * 7, [0.0] * 6, [math.radians(5.01)] * 7]:
