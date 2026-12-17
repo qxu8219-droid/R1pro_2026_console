@@ -262,7 +262,7 @@ class Guard:
         self.enabled = self.exiting = False
         self.stamps = {}
         self.serial = self.next_report = self.next_output = self.next_brake = 0
-        self.pulse_deadline = self.arm_deadline = 0
+        self.pulse_deadline = self.last_pulse = self.arm_deadline = 0
         self.velocity = ZERO
         self.epoch = None
 
@@ -309,9 +309,9 @@ class Guard:
         if reason:
             raise Rejected(reason)
         if self.epoch is not None and self.epoch != sample["epoch"]:
-            raise Rejected("遥控模式、故障状态或控制权发生变化")
+            raise Rejected(sample.get("epoch_reason") or "遥控模式、故障状态或控制权发生变化")
         if self.enabled and now >= self.pulse_deadline:
-            raise Rejected("控制心跳超时")
+            raise Rejected(f"控制心跳已过期（距上次 {1000*(now-self.last_pulse):.0f} ms）")
         if (self.jog or self.grip) and not stationary(sample["data"]["feedback"]):
             raise Rejected("底盘未静止，已停止上肢动作")
         ages = sample["data"]["ros"]["feedback_age_s"]
@@ -417,13 +417,19 @@ class Guard:
         if not isinstance(cmd, dict):
             raise Rejected("无效的消息")
         op, stamp = cmd.get("op"), cmd.get("stamp")
+        # Stop repeats braking for 200 ms. Pulses already in transit cannot
+        # renew the released lease or overwrite the reason for losing it.
+        if op == "pulse" and not self.enabled and self.lock is None:
+            return
         if op == "stop":
             self.stop()
             return
         self.verify(sample, now)
         issued = self.stamps.get(stamp) if type(stamp) is int else None
         if not issued or now - issued[0] >= MAX_STAMP_AGE or issued[1] != sample["epoch"]:
-            raise Rejected("指令过期，请重新操作")
+            if type(stamp) is int and 0 <= stamp <= now * 1000:
+                raise Rejected(f"指令过期或状态已失效（反馈时间戳距今 {now*1000-stamp:.0f} ms）")
+            raise Rejected("控制指令缺少有效的反馈时间戳")
         if op == "arm" and not self.lock:
             self.lock = self.acquire()
             self.epoch = sample["epoch"]
@@ -443,6 +449,7 @@ class Guard:
                 raise Rejected("不能同时执行手动移动和步进动作")
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
+            self.last_pulse = now
             self.pulse_deadline = min(now + MAX_PULSE_AGE, issued[0] + MAX_STAMP_AGE)
             return
         fb = sample["data"]["feedback"]
@@ -488,11 +495,14 @@ class Guard:
             if not ready:
                 return
             self.enabled = True
+            self.last_pulse = now
             self.pulse_deadline = now + MAX_PULSE_AGE
             self.next_report = self.next_brake = 0
             self.next_output = now
-        if not ready or now - self.next_output > 0.10:
-            raise Rejected("控制接口失联或控制循环超时")
+        if not ready:
+            raise Rejected("ROS 运控订阅失联")
+        if now - self.next_output > 0.10:
+            raise Rejected(f"控制循环超时（延迟 {1000*(now-self.next_output):.0f} ms）")
         if now < self.next_output:
             return
         self.next_output = max(self.next_output + PERIOD, now + 0.5 * PERIOD)
@@ -538,7 +548,10 @@ class Guard:
             if self.clock() >= self.next_report:
                 self.report(sample, self.clock())
         except Rejected as exc:
+            releasing = self.lock is not None
             self.stop()
+            if releasing:
+                self.report(self.bridge.snapshot(), self.clock())
             self.send(event("error", str(exc)))
         except Exception:
             self.stop()

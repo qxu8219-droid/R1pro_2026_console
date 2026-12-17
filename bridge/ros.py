@@ -83,6 +83,8 @@ class Bridge:
         self._samples = {}
         self._frames = {}
         self._epoch = 0
+        self._epoch_reason = ""
+        self._blocked_reason = ""
         self._blocked_until = 0.0
         self._failure = ""
         self._graph_checked = -math.inf
@@ -142,7 +144,7 @@ class Bridge:
                 self._executor.spin_once(timeout_sec=0.05)
         except Exception:
             with self._lock:
-                self._failure = "ROS 2 反馈线程已中断"
+                self._failure = self._epoch_reason = "ROS 2 反馈线程已中断"
                 self._epoch += 1
 
     def _receive(self, key, decode, message):
@@ -155,13 +157,18 @@ class Bridge:
             previous = self._samples.get(key)
             if value is None:
                 self._samples.pop(key, None)
+                self._epoch_reason = f"反馈数据无效 · {key}"
                 self._epoch += 1
                 return
             if previous:
                 stamp, old = previous
-                if (now - stamp > self._expiry.get(key, math.inf)
-                        or (key in ("mode", "hdas") and value != old)
-                        or (key == "faults" and value["active"] != old["active"])):
+                if now - stamp > self._expiry.get(key, math.inf):
+                    self._epoch_reason = f"反馈间隔异常 · {key} · {(now-stamp)*1000:.0f} ms"
+                    self._epoch += 1
+                elif ((key in ("mode", "hdas") and value != old)
+                      or (key == "faults" and value["active"] != old["active"])):
+                    self._epoch_reason = {"mode": "遥控器模式发生切换", "hdas": "HDAS 诊断状态改变",
+                                          "faults": "底盘故障状态改变"}[key]
                     self._epoch += 1
             self._samples[key] = (now, value)
             if key.startswith(("arm_", "ee_")):
@@ -179,6 +186,8 @@ class Bridge:
                 if message == sent:
                     del pending[index]
                     return
+            self._blocked_reason = f"控制回声未匹配，可能有其他控制源 · /motion_target/{key}"
+            self._epoch_reason = self._blocked_reason
             self._blocked_until = now + 1.0
             self._epoch += 1
 
@@ -207,8 +216,8 @@ class Bridge:
             now = time.monotonic()
             samples = self._samples.copy()
             frames = self._frames.copy()
-            epoch = self._epoch
-            reason = self._failure or ("检测到其他控制源正在发指令" if now < self._blocked_until else "")
+            epoch, epoch_reason = self._epoch, self._epoch_reason
+            reason = self._failure or (self._blocked_reason if now < self._blocked_until else "")
         ages = {key: now - stamp for key, (stamp, _) in samples.items()}
         for key, limit in self._expiry.items():
             if ages.get(key, math.inf) > limit:
@@ -231,7 +240,7 @@ class Bridge:
         data = {"feedback": feedback, "ros": ros, "ok": ros["online"], "t": time.time(),
                 "limits": {"max_vx": 0.1, "max_vy": 0.1, "max_wz": 0.3}, "acc_limits": {}}
         # Internal frame counters stay outside the status payload sent over SSH.
-        return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "frames": frames,
+        return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "epoch_reason": epoch_reason, "frames": frames,
                 "reason": reason, "data": data}
 
     def open(self):

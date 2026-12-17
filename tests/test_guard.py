@@ -198,6 +198,41 @@ class GuardTests(unittest.TestCase):
         self.command("arm", stamp=old)
         self.assertEqual(self.b.sent, [])
 
+    def test_late_pulses_cannot_hide_original_disarm_reason(self):
+        self.arm()
+        old = self.out[-1]["stamp"]
+        self.b.sample["reason"] = "遥控器信号过期"
+        self.guard.tick()
+        self.b.sample["reason"] = ""
+        self.assert_released()
+        last_status = next(m for m in reversed(self.out) if m["type"] == "status")
+        self.assertFalse(last_status["enabled"])
+        for _ in range(3):
+            self.guard.tick([dict(op="pulse", stamp=old, dir="stop", speed=.03)])
+        errors = [m["message"] for m in self.out if m.get("level") == "error"]
+        self.assertEqual(errors, ["遥控器信号过期"])
+        self.assertFalse(self.guard.enabled)
+        self.assertEqual(len(self.b.sent), 22)
+
+    def test_control_loop_timeout_distinguishes_scheduling_from_discovery(self):
+        self.arm()
+        self.b.advance(.171)
+        self.guard.tick()
+        self.assert_released()
+        self.assertIn("151 ms", self.out[-1]["message"])
+        self.assertNotIn("失联", self.out[-1]["message"])
+
+    def test_expired_stamp_does_not_rearm_and_reports_age(self):
+        self.arm()
+        old = self.out[-1]["stamp"]
+        for _ in range(24):
+            self.pulse()
+        elapsed = self.b.now*1000-old
+        self.command("ee", arm="right", axis="z", mm=3, stamp=old)
+        self.assert_released()
+        self.assertIn(f"{elapsed:.0f} ms", self.out[-1]["message"])
+        self.assertFalse(self.ik.solve.called)
+
     def test_loss_of_subscribers_stops_immediately(self):
         self.arm()
         self.b.matched = False
