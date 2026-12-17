@@ -1,0 +1,60 @@
+name: Repository checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'docs/**', 'chore/**']
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Check repository policy, whitespace and versions
+        run: node scripts/check-repository.cjs ci
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - name: Exercise local simulator without a robot
+        run: xvfb-run -a npm run test:ui
+      - name: Check release tag and notes
+        if: github.ref_type == 'tag'
+        run: node scripts/check-repository.cjs tag "$GITHUB_REF_NAME"
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && github.event.created
+    needs: baseline
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish source and release notes for this main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          test "$(git cat-file -t "refs/tags/$tag")" = tag
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+          cp "docs/releases/$tag.md" "$RUNNER_TEMP/notes.md"
+          printf '\n提交 SHA · `%s`\n' "$(git rev-parse HEAD)" >> "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" --verify-tag --title "R1 Console $tag" --notes-file "$RUNNER_TEMP/notes.md"

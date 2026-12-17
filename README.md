@@ -1,0 +1,97 @@
+# R1 Console
+
+适配星海图 R1 Pro 2026 的独立桌面控制台。此版本已在 Ubuntu 22.04 上进行桌面测试，在指定真机上只读验证了 SSH、ROS 2 状态、四路相机和模型读取。**真机运动和物理制动尚未验收，首轮必须由现场人员看护。**
+
+[首版 v1.0](docs/releases/v1.0.md) · [操作卡](docs/操作卡.md) · [开发与发布规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+
+![R1 Console 离线模拟界面](docs/simulator.png)
+
+*图中为本地模拟器生成的状态，未连接机器人。*
+
+## 给同事使用
+
+公开 Release 提供源码。团队从对应标签构建并验收安装包后，按系统选择一个包，同时提供 [操作卡](docs/操作卡.md)、[配置模板](configs/robot.example.json) 和 `SHA256SUMS`。客户端无需另外安装 ROS、Python 或 Node.js。
+
+| 系统 | 文件 | 打开方式 |
+| --- | --- | --- |
+| Ubuntu x86_64 | `R1-Console-1.0.0-linux-amd64.deb` | 用系统软件安装器打开，安装后从应用菜单打开 R1 Console |
+| Ubuntu x86_64 | `R1-Console-1.0.0-linux-x86_64.AppImage` | 保留执行权限后直接打开，需系统支持 FUSE |
+| Windows x64 | `R1-Console-1.0.0-win-x64.zip` | 完整解压后运行 `R1 Console.exe`，保留同级文件 |
+| macOS · Apple 芯片 | `R1-Console-1.0.0-mac-arm64.zip` | 解压后打开 `R1 Console.app` |
+| macOS · Intel | `R1-Console-1.0.0-mac-x64.zip` | 同上 |
+
+本次是内部试用构建。Windows 包未签名。Mac 包只做 ad hoc 签名，未使用 Apple Developer ID 或公证。两者在 Ubuntu 上交叉打包，尚未在目标系统实测，系统策略可能阻止运行。正式分发前请使用团队证书在对应平台构建、签名、验收。不要关闭系统安全防护。
+
+若 Ubuntu 不支持 FUSE 挂载，可以在 AppImage 文件所在目录使用解包运行模式。
+
+```bash
+APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-1.0.0-linux-x86_64.AppImage
+```
+
+## 配置设备
+
+模拟练习无需配置。需要连接真机时，将 [robot.example.json](configs/robot.example.json) 复制为 `robot.json` 并填入本地实际值。模板中的示例地址和指纹占位符不能用于连接。只允许以下三个字段。
+
+| 键 | 内容 |
+| --- | --- |
+| `host` | 机器人 IPv4 地址 |
+| `username` | 已获授权的机器人 SSH 用户名 |
+| `pin` | 由设备管理员通过可信渠道核实的 Ed25519 主机公钥 SHA-256 指纹，含 `SHA256:` 前缀，不含末尾等号 |
+
+管理员可在设备本机以 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` 查看指纹。不要把首次联网返回的未知指纹直接当作可信值。配置文件只应允许受信任的本机用户修改，禁止保存密码或私钥。
+
+| 运行环境 | 配置文件 |
+| --- | --- |
+| Windows | `%APPDATA%\R1 Console\robot.json` |
+| macOS | `~/Library/Application Support/R1 Console/robot.json` |
+| Ubuntu | `~/.config/R1 Console/robot.json`，设置了 `XDG_CONFIG_HOME` 时使用该目录下的 `R1 Console/robot.json` |
+| 源码开发 | 优先读取 `configs/local/robot.json`，缺失时才尝试用户目录 |
+
+修改后重启。配置文件缺失、格式不符或指纹校验不通过时拒绝 SSH。开发目录中的配置无效时不会回退连接另一台设备。
+
+## 如何连接
+
+1. 可以先进入 **模拟练习**，练习方向键、机械臂步进和退出控制。模拟数据只在本机内存中变化，不连接 SSH，也不模拟动力学、碰撞或关节行程。
+2. 退出模拟后选 **连接机器人**，核对本机配置的设备地址和账号。端口为 22，密码仅用于当次 SSH 登录，应用不将密码写入文件、设置或操作记录。换 IP 后仍要求匹配同一已绑定的主机密钥。
+3. 登录后自动订阅反馈，默认只读。打开 **设备诊断** 核对电量、底盘故障、HDAS、遥控器模式、关节角和反馈时间。**相机画面** 可在头部左目、头部右目和左右腕间切换，每次仅解码一路，最多 6 帧/秒。画面有延迟，现场观察优先。
+4. 默认模型为静态外观。只读状态下点 **加载实时模型** 从机器人自身的 SDK 读取 `r1pro_2026.urdf` 和 46 份 STL，约 32 MiB。躯干、双臂和夹爪姿态来自反馈，底盘固定在视图原点。界面标记 **姿态已冻结** 时停止更新。仅供观察，不用于避碰。
+5. 真机使用前请阅读[操作卡](docs/操作卡.md)。机器人上的原有 Web 控制台、VR 遥操作、导航或其他控制程序不得同时操控。软件停控只针对本应用当前持有的会话。
+
+## 通信与限制
+
+- Electron 在本地加载打包资源，渲染进程使用沙箱与上下文隔离。预加载脚本只暴露限定操作。主进程通过 SSH 运行本应用自带的 Python 程序，标准输入输出传递控制和反馈。没有网页后端、浏览器登录、额外监听端口或常驻部署，不改机器人原控制台和启动项。
+- 当前支持的型号标识为 `/opt/galaxea/body/ROBOT_NAME` 中的 `R1PRO`，从 `~/galaxea/sdk/package_info.txt` 识别 SDK 2.4.0。使用 ROS 2 Humble、Fast DDS、域 0 和机器人现有 `/opt/galaxea/find_server/super_client_profile.xml`。需要机器人上的 HDAS、moca_adapter、发现服务及相应传感器已运行，程序不会自动启动它们。
+- 校验主机指纹、型号、SDK 和 ROS 控制条件。检查已发现的 HDAS 和 moca_adapter 是否唯一，遥控器是否处于模式 5、反馈是否有效、底盘和双臂是否静止、有无故障及其他活跃指令。在机器人上用 Linux 抽象 Unix 套接字互斥。同一时刻仅一个本应用会话能持有控制。其他 ROS 程序不遵守这把锁。Humble 无法始终识别指令来源，程序用已发送消息做短时回声匹配。同值制动消息尤其难区分。仍需现场协调控制权。
+- 机器人端限速并执行互锁。使能后桌面端约每 80 ms 续发一次，远端以 50 Hz 刷新底盘命令。350 ms 无续发或状态时间戳超过 450 ms 会触发停控流程。遥控器切换、反馈超时、外部活动、退出或断线时也会尝试停控。停控会重复约 200 ms 发送零速和制动请求，关节步进被中断时在反馈可信的条件下请求保持。超时值是软件判定阈值，无法保证实际停车时间。系统卡死、强制杀进程或硬件故障时软件保护可能失效。
+- 只在使能后向 `/motion_target/` 下的 `target_speed_chassis`、`brake_mode`、`target_joint_state_arm_{left,right}` 和 `target_position_gripper_{left,right}` 发布。底盘制动请求只在零速时锁轮，没有物理刹车状态回读。躯干仅监测。没有自动避障、碰撞规划、导航、回零或远程上电。
+- 模型网格按需从真机读取。应用不将图像、模型、反馈或密码写入日志文件。手动导出的操作记录包含连接地址和本机请求，按团队内网资料管理。
+
+## 本地开发与验证
+
+参与开发请先读 [AGENTS.md](AGENTS.md) 和 [CONTRIBUTING.md](CONTRIBUTING.md)，从最新主线建立短分支。首次克隆且没有自定义 Git 钩子时，执行 `npm run hooks:install`。项目使用 Node.js 24 或 26、npm 和 Python 3，依赖由锁文件固定。
+
+```bash
+npm ci
+npm start
+```
+
+仅浏览界面可用 `npm run dev`，只绑定本机。SSH 仅在桌面应用中启用。
+
+```bash
+npm run build
+npm test
+npm run test:ui
+```
+
+前两项检查类型、前端构建、SSH 传输与纯模拟安全测试。桌面测试需要图形会话，仅进入模拟练习。可选的 ROS 2 集成测试需在本机安装 Humble，脚本限制回环、独立域及随机测试话题前缀，不连接真机。
+
+```bash
+source /opt/ros/humble/setup.bash
+python3 -B tests/ros_loopback.py
+```
+
+运行 `npm run package` 构建当前系统默认安装包，输出在 `release/`。GitHub Actions 提供手动跨平台构建流程。发布标签会触发公开源码发布，参阅[版本与回退规则](CONTRIBUTING.md)。更换设备或重刷系统时先核对新公钥、SDK、话题和关节限位，再更新本地配置。
+
+### 参考
+
+型号与关节控制依据星海图 [R1 Pro 2026 规格](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/)、[驱动接口](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/software_interface/r1pro_driver/)、[运控接口](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/software_interface/r1pro_motion_control/)、[示例代码](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/development/r1pro_sample_code/) 和本机 SDK 的 URDF。现场人员应阅读[快速开始与物理急停](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/getting_started/quick_start/r1pro_quick_start/)和[遥控器指南](https://docs.galaxea-dynamics.com/R1Pro/docs/2026/getting_started/controller/r1pro_controller_guide/)。
