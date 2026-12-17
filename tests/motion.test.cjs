@@ -58,3 +58,26 @@ test('Simulated end-effector move only offsets the selected coordinate, in milli
   assert.deepEqual(r.data.feedback.ee_right.pos,[.35,-.27,.91])
   assert.deepEqual(r.data.feedback.ee_left,s.data.feedback.ee_left)
 })
+
+test('Precision buttons reject stale motion feedback before sending',()=>{
+  const {precisionReady}=require('../src/protocol.ts')
+  const s=start()
+  assert.ok(precisionReady(s,'ee','left'))
+  s.data.ros.feedback_age_s.ee_left=.1
+  assert.equal(precisionReady(s,'ee','left'),false)
+  assert.ok(precisionReady(s,'ee','right'))
+  s.data.ros.feedback_age_s.torso=.12
+  assert.equal(precisionReady(s,'jog','right'),false)
+  assert.ok(precisionReady(s,'step','left'))
+  s.data.ros.feedback_age_s.chassis=.12
+  assert.equal(precisionReady(s,'step','left'),false)
+})
+
+test('Gripper exercise blocks other movement until its 1.5 second hold ends',()=>{
+  let s=simulate(start(),{op:'grip',arm:'right',delta:-2},10)
+  assert.ok(motionBusy(s))
+  s=simulate(s,{...pulse,dir:'forward'},700)
+  assert.equal(s.data.feedback.chassis.vx,0)
+  assert.ok(!motionBusy(simulate(s,pulse,1510)))
+  assert.ok(!motionBusy(simulate(s,{op:'stop'},1000)))
+})

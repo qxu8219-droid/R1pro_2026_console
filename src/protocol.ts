@@ -34,7 +34,7 @@ export type Status = {
     arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
     ee_step:Motion & {arm?:Side,mm?:number,axis?:Axis,reason:string},
-    grip:{active:boolean}
+    grip:{active:boolean,until?:number}
   }
 }
 export type Notice = Status | {type:'closed',reason:string} | {type:'event',level:Level,message:string}
@@ -72,6 +72,17 @@ export function jointData(s:Status|null, group:Group) {
 }
 export function motionBusy(s:Status|null) {
   return !!s && (s.data.step.active || s.data.ee_step.active || s.data.arm_jog.active || s.data.grip.active)
+}
+export function precisionReady(s:Status|null, op:'step'|'jog'|'ee', side:Side) {
+  if(!s)return false
+  const age=(key:string)=>{
+    const value=s.data.ros.feedback_age_s[key]
+    return value!=null&&value>=0&&value<.1
+  }
+  if(!age('chassis')||!fresh(s,'chassis'))return false
+  if(op==='step')return true
+  if(!age('torso')||!age('arm_'+side)||!jointData(s,side)||!jointData(s,'torso'))return false
+  return op==='jog'||(age('ee_'+side)&&s.data.feedback[`ee_${side}`]?.frame==='base_link'&&!s.data.ee_step.reason)
 }
 export function withinLimits(s:Status|null, side:Side, joint:number, delta:number) {
   const angle=jointData(s,side)?.[joint-1]
@@ -130,15 +141,20 @@ export function simulate(s:Status,c:Command,now=performance.now()):Status {
     next.data.state={mode:next.enabled?'armed':'disarmed',has_owner:next.enabled,is_owner:next.enabled,brake_engaged:!next.enabled,armed_elapsed_s:null}
     f.chassis={vx:0,vy:0,wz:0}
     delete next.exercise
+    next.data.grip={active:false}
     Object.assign(next.data,{arm_jog:idle(),step:idle(),ee_step:{...idle(),reason:''}})
+  }else if(next.enabled&&next.data.grip.active){
+    if(now>=(next.data.grip.until??0))next.data.grip={active:false}
   }else if(next.enabled&&next.exercise){
     exerciseFrame(next,now)
   }else if(next.enabled){
     if(c.op==='pulse'){
+      if(c.dir!=='stop')next.data.step=idle()
       const w=angular[speedLevels.indexOf(c.speed)]
       f.chassis={vx:c.dir==='forward'?c.speed:c.dir==='back'?-c.speed:0,vy:c.dir==='left'?c.speed:c.dir==='right'?-c.speed:0,wz:c.dir==='turn_left'?w:c.dir==='turn_right'?-w:0}
     }else if(c.op==='grip'){
       const g=f[`gripper_${c.arm}`]
+      next.data.grip={active:true,until:now+1500}
       g.pos=Math.max(0,Math.min(100,g.pos+c.delta))
     }else{
       if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s

@@ -4,9 +4,10 @@ import {Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, 
 import {Viewport} from './Viewport'
 import {Controls,bindings,type Tool} from './Controls'
 import {ArmDialog,ConnectDialog,Device,Diagnostics,Logs} from './Panels'
-import {angular,speedLevels,directionNames,simulate,simulated,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
+import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,precisionReady,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
 import {version} from '../package.json'
 import './style.css'
+import './motion.css'
 
 const tabs=[['操控台',Gamepad2],['设备诊断',Activity],['操作记录',ClipboardList]] as const
 function App(){
@@ -17,6 +18,11 @@ function App(){
   const [username,setUsername]=useState('')
   const [s,setStatus]=useState<Status|null>(null)
   const [tool,setTool]=useState<Tool>('底盘')
+  const [group,setGroup]=useState<Group>('left')
+  const [side,setSide]=useState<Side>('left')
+  const [showJoints,setShowJoints]=useState(true)
+  const [distance,setDistance]=useState(false)
+  const waiting=useRef(false)
   const [loading,setLoading]=useState(false)
   const [speed,setSpeed]=useState(.03)
   const [dir,setDir]=useState<Direction>('stop')
@@ -31,6 +37,10 @@ function App(){
   const online=link==='online', practice=link==='demo', connecting=link==='connecting'
   const enabled=!!s?.enabled
   const canEnable=!!s&&!enabled&&!pending&&!s.reason&&!loading
+  const resetControls=useCallback(()=>{
+    rate.current=.03
+    setSpeed(.03);setDistance(false);setGroup('left');setSide('left');setTool('底盘');setShowJoints(true)
+  },[])
   const log=useCallback((message:string,level:Level='info')=>{
     const entry={message:(demo.current?'[模拟] ':'')+message,time:new Date().toLocaleTimeString('zh-CN',{hour12:false}),level}
     setEntries(items=>[entry,...items].slice(0,300))
@@ -50,10 +60,14 @@ function App(){
       clearTimeout(pendingTimer.current)
     }
     armed.current=!!status?.enabled
+    if(!status?.enabled||motionBusy(status)){
+      waiting.current=false
+      clearTimeout(busyTimer.current)
+      setBusy(false)
+    }
     if(!status?.enabled){
       held.current={id:'',dir:'stop'}
       setDir('stop')
-      setBusy(false)
     }
     setStatus(status)
   },[log])
@@ -67,6 +81,9 @@ function App(){
   const stop=useCallback(()=>{
     held.current={id:'',dir:'stop'}
     setDir('stop')
+    waiting.current=false
+    clearTimeout(busyTimer.current)
+    setBusy(false)
     const active=armed.current||requested.current
     requested.current=false
     armed.current=false
@@ -86,12 +103,12 @@ function App(){
     send({op:'pulse',speed:rate.current,dir:held.current.dir})
   },[send])
   const press=useCallback((d:Direction,id:string)=>{
-    if(!armed.current||!requested.current||held.current.id||busy||s?.data.arm_jog.active||page!==0||tool!=='底盘'||dialog)return
+    if(!armed.current||!requested.current||held.current.id||waiting.current||motionBusy(latest.current)||distance||page!==0||tool!=='底盘'||dialog)return
     held.current={id,dir:d}
     setDir(d)
     pulse()
     log(directionNames[d]+' · '+(d.startsWith('turn')?angular[speedLevels.indexOf(rate.current)]+' rad/s':rate.current+' m/s'))
-  },[busy,dialog,page,pulse,tool,log,s?.data.arm_jog.active])
+  },[dialog,distance,page,pulse,tool,log])
   const release=useCallback((id:string)=>{
     if(held.current.id!==id)return
     held.current={id:'',dir:'stop'}
@@ -107,7 +124,7 @@ function App(){
     const remove=window.robot?.listen(msg=>{
       if(demo.current)return
       if(msg.type==='closed'){
-        accept(null);setLink('offline');setPending(false);requested.current=false;setDialog(null)
+        accept(null);resetControls();setLink('offline');setPending(false);requested.current=false;setDialog(null)
         log(msg.reason||'已断开连接',msg.reason?'error':'info')
       }else if(msg.type==='status'){
         if(!latest.current)log('SSH 已就绪，正在订阅 ROS 2 反馈')
@@ -137,11 +154,12 @@ function App(){
       document.removeEventListener('visibilitychange',hidden)
       window.removeEventListener('pagehide',stop)
     }
-  },[accept,pulse,stop,log,report])
+  },[accept,pulse,stop,log,report,resetControls])
   useEffect(()=>{
     function keydown(e:KeyboardEvent){
       if(e.key==='Escape'){stop();return}
-      if(dialog||e.repeat||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
+      if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target instanceof HTMLButtonElement){e.preventDefault();return}
+      if(dialog||e.repeat||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||e.target instanceof HTMLInputElement)return
       const key=e.key.toLowerCase()
       if(Object.hasOwn(bindings,key))press(bindings[key],key)
     }
@@ -157,6 +175,7 @@ function App(){
   function login(opts:Login){
     setDialog(null)
     if(!window.robot){report('请在 R1 Console 桌面应用中连接真机');return}
+    resetControls()
     setHost(opts.host);setUsername(opts.username);setLink('connecting')
     setToast('')
     log('正在通过 SSH 连接 '+opts.host)
@@ -164,6 +183,7 @@ function App(){
   }
   function startDemo(){
     if(link!=='offline')return
+    resetControls()
     demo.current=true
     setLink('demo');setToast('')
     accept(simulated())
@@ -177,7 +197,7 @@ function App(){
       demo.current=false
       setLink('offline')
     }else window.robot?.disconnect()
-    rate.current=.03;setSpeed(.03);setTool('底盘')
+    resetControls()
   }
   function enable(){
     if(!canEnable||page!==0)return
@@ -188,12 +208,35 @@ function App(){
     send({op:'arm'})
   }
   function step(c:Command){
-    if(!armed.current||busy||held.current.id||(c.op!=='jog'&&c.op!=='grip'))return
-    setBusy(true)
-    clearTimeout(busyTimer.current)
-    busyTimer.current=window.setTimeout(()=>setBusy(false),c.op==='grip'?1750:700)
+    if(!armed.current||!requested.current||waiting.current||motionBusy(latest.current)||held.current.id||
+      page!==0||dialog||c.op==='pulse'||c.op==='arm'||c.op==='stop')return
+    if(c.op!=='grip'&&!precisionReady(latest.current,c.op,c.op==='step'?side:c.arm))return
+    if(!demo.current){
+      if(performance.now()-lastUpdate.current>=300){stop();report('反馈延迟，已取消动作');return}
+      waiting.current=true
+      setBusy(true)
+      clearTimeout(busyTimer.current)
+      busyTimer.current=window.setTimeout(()=>{
+        if(waiting.current){stop();report('未收到运动确认，已请求停控')}
+      },700)
+    }
     send(c)
-    log((c.arm==='left'?'左':'右')+(c.op==='grip'?'夹爪开度':'臂 J'+c.joint)+' 请求 '+(c.delta>0?'+':'')+c.delta+(c.op==='grip'?'%':'°'))
+    if(c.op==='step'){
+      log(`请求底盘${directionNames[c.dir]} ${c.mm} mm`)
+      return
+    }
+    const name=c.arm==='left'?'左':'右'
+    if(c.op==='ee'){
+      log(`请求${name}臂末端 ${c.axis.toUpperCase()} ${c.mm>0?'+':''}${c.mm} mm`)
+    }else log(name+(c.op==='grip'?'夹爪开度':'臂 J'+c.joint)+' 请求 '+(c.delta>0?'+':'')+c.delta+(c.op==='grip'?'%':'°'))
+  }
+  function selectTool(t:Tool){
+    setTool(t)
+    if(t==='机械臂'||t==='末端'){setGroup(side);setShowJoints(true)}
+  }
+  function selectSide(v:Side){
+    setSide(v)
+    if(tool!=='夹爪'){setGroup(v);setShowJoints(true)}
   }
   return <div className="shell">
     <header>
@@ -209,11 +252,13 @@ function App(){
     {practice&&<div className="demo-banner">模拟练习 · 仅演示操作与数值变化，不连接真机</div>}
     <main>
       <div hidden={page!==0} className="workspace">
-        <Device s={s} host={host} demo={practice} connect={()=>setDialog('login')} simulate={startDemo} diagnose={()=>go(1)}/>
+        <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(1)}
+          group={group} selectGroup={setGroup} showJoints={showJoints} onShowJoints={setShowJoints}/>
         <Viewport status={s} online={online} visible={page===0} report={report} onBusy={setLoading}/>
-        <Controls status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable} busy={busy||!!s?.data.arm_jog.active}
+        <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable} busy={busy||motionBusy(s)}
+          side={side} onSide={selectSide} distance={distance} onDistance={setDistance}
           onSpeed={v=>{rate.current=v;setSpeed(v)}} onPress={press} onRelease={release} onEnable={()=>practice?enable():setDialog('arm')}
-          stop={stop} onStep={step} tool={tool} onTool={setTool}/>
+          stop={stop} onStep={step} tool={tool} onTool={selectTool}/>
       </div>
       {page===1&&<Diagnostics s={s} demo={practice}/>}
       {page===2&&<Logs entries={entries}/>}

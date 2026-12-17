@@ -1,0 +1,137 @@
+.workspace{grid-template-columns:clamp(258px,21vw,336px) minmax(350px,1fr) clamp(310px,26vw,410px)}
+.device-info{padding-block:clamp(13px,1.1vw,20px)}
+.device-info h2{font-size:14px;min-height:20px}
+.device-info .robot-name{font-size:22px;margin-top:9px}
+.device-info .split-line{margin:12px 0}
+.device-info .battery-fill{margin:6px 0 10px}
+.feedback-heading{gap:12px;align-items:center}
+.feedback-heading button{font-size:14px;color:var(--gray);border-radius:0}
+.feedback-heading button[aria-pressed=true]{font-size:15px;color:#1b2c45;font-weight:650}
+.feedback-heading button+button{border-left:1px solid var(--line);padding-left:12px}
+.joint-feedback,.joint-rows{flex:1;display:flex;flex-direction:column}
+.joint-tabs{display:flex;gap:4px;background:#f0f3f8;padding:3px;margin:12px 0;border-radius:8px}
+.joint-tabs button{flex:1;color:var(--gray);font-size:13px;height:29px}
+.joint-tabs button[aria-pressed=true]{background:#fff;color:var(--blue);font-weight:600;box-shadow:0 1px 3px #7187a72b}
+.joint-legend,.joint-row{display:grid;grid-template-columns:31px minmax(85px,1fr) 67px;gap:6px;align-items:center}
+.joint-legend{font-size:11px;color:var(--gray);padding-bottom:4px}
+.joint-legend span:last-child,.joint-angle{text-align:right}
+.joint-row{flex:1;min-height:34px;max-height:64px;font-size:13px;font-weight:550;border-bottom:1px solid #eef2f7}
+.joint-row:last-child{border:none}
+.joint-bounds{display:grid;grid-template-columns:auto auto;font-size:11px;line-height:1.2;font-weight:400;color:#64738a;row-gap:4px;padding-bottom:2px}
+.joint-bounds span:nth-child(2){text-align:right}
+.rail{position:relative;height:4px;border-radius:4px;background:#dfe8f5;grid-column:span 2}
+.rail i{position:absolute;top:50%;transform:translate(-50%,-50%);width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 1px white}
+.moving{color:var(--blue);background:#f3f7ff}
+.near-limit,.feedback-stale{color:#ac5903}
+.near-limit .rail i{background:#e58314}
+.near-limit b{margin-right:3px}
+.feedback-stale{font-size:12px}
+.device .systems{padding-block:15px}
+.device .systems .split-line{margin:11px 0}
+.device .alt-action{padding-block:12px}
+@media(max-width:1200px){
+  .workspace{grid-template-columns:250px minmax(340px,1fr) 306px}
+}
+@media(max-height:840px){
+  .device-info h2{display:none}
+  .device-info .robot-name{margin:0;font-size:20px}
+  .device-info .split-line{margin:7px 0}
+  .device-info .address{line-height:1.2}
+  .device-info .battery-fill{margin:5px 0 8px;height:5px}
+  .device .systems{padding-block:12px}
+  .joint-tabs{margin:7px 0}
+  .joint-tabs button{height:26px}
+  .joint-row{min-height:31px}
+  .device .alt-action{padding-block:9px}
+  .device .systems .split-line{margin:8px 0}
+}
+.controls .switcher{margin-block:16px 18px}
+.drive-mode{display:flex;border-bottom:1px solid var(--line);gap:21px;margin-bottom:18px}
+.drive-mode button{font-size:14px;color:var(--gray);border-radius:0;border-bottom:2px solid transparent;padding:0 2px 10px}
+.drive-mode button[aria-pressed=true]{color:var(--blue);border-color:var(--blue);font-weight:600}
+.controls .pad{padding:18px 0 13px;max-width:300px}
+.controls .pad button{height:clamp(62px,8.3vh,86px)}
+.pad .forward,.pad .back{grid-column:2}
+.pad .left{grid-column:1}
+.distance .pad button{height:clamp(57px,7.6vh,80px)}
+.mm-input{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;margin:16px 0 4px}
+.mm-input .muted{font-size:12px;font-weight:400}
+.mm-input input{font:inherit;margin-left:auto;padding:7px 6px 7px 10px;width:84px;border:1px solid #c5d3e6;border-radius:6px;text-align:right;color:var(--blue);background:white}
+.mm-input input[aria-invalid=true]{border-color:#d94642;color:#b6262b}
+.controls .usage{margin-bottom:12px}
+.end-effector{margin-top:21px;flex:1}
+.xyz{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.xyz div{display:flex;flex-direction:column;gap:5px;background:#f4f7fc;border-radius:6px;padding:9px 12px;font-weight:600}
+.xyz span{font-size:11px;color:var(--gray)}
+.axis-buttons{display:grid;gap:9px;margin:18px 0}
+.axis-buttons>div{display:flex;align-items:center;gap:12px}
+.axis-buttons button{height:42px;border:1px solid #d8e3f4;border-radius:8px;color:var(--blue);flex:1;gap:10px}
+.axis-buttons button:disabled{color:#8493a9;background:#f6f8fb}
+.axis-buttons strong{width:24px;text-align:center}
+.axis-buttons svg{width:16px}
+.end-effector p{font-size:12px;line-height:1.65;margin-bottom:16px}
+.motion-progress{display:grid;grid-template-columns:auto auto;align-items:center;gap:6px;color:#445673;font-size:12px;margin-bottom:9px}
+.motion-progress strong{text-align:right;color:var(--blue)}
+.motion-progress progress{grid-column:1/-1;display:block;width:100%;height:5px;accent-color:var(--blue);border:0}
+.motion-progress progress::-webkit-progress-bar{background:#e5edf8;border-radius:4px}
+.motion-progress progress::-webkit-progress-value{background:var(--blue);border-radius:4px}
+.controls .enable-zone{padding-top:14px}
+.controls .choices button:disabled,.joint-grid button:disabled{opacity:.76}
+@media(max-height:840px){
+  .controls .switcher{margin-block:11px 14px}
+  .drive-mode{margin-bottom:12px}
+  .drive-mode button{padding-bottom:7px}
+  .controls .pad{padding-block:11px 9px}
+  .controls .pad button{height:clamp(51px,7.8vh,65px);gap:2px}
+  .distance .pad button{height:clamp(50px,7.3vh,62px)}
+  .controls .usage{font-size:12px;margin-bottom:8px}
+  .controls .enable-zone{padding-top:10px}
+  .controls .enable-zone p{margin-bottom:7px}
+  .motion-progress{margin-bottom:6px}
+  .end-effector{margin-top:15px}
+  .axis-buttons{margin-block:12px;gap:7px}
+  .axis-buttons button{height:33px}
+  .end-effector p{margin-bottom:9px}
+  .mm-input{margin-top:9px}
+}
+.pad button.pushed:disabled{background:var(--blue);color:#fff;border-color:var(--blue)}
+.pad button.pushed>svg,.pad button.pushed:disabled>svg{background:transparent;color:white}
+@media(max-height:785px){
+  .shell{min-height:650px}
+  header{height:54px}
+  footer{height:31px}
+  .demo-banner{line-height:23px}
+  main{padding-block:9px}
+  .device{gap:9px}
+  .device-info{padding-block:10px}
+  .device-info .battery{font-size:12px}
+  .device-info .battery strong{font-size:16px}
+  .device-info .address{margin:0;font-size:12px}
+  .device .systems{padding-block:9px}
+  .device .alt-action{padding-block:7px}
+  .device .systems .split-line{margin:5px 0}
+  .joint-row{min-height:29px}
+  .controls{padding-block:10px}
+  .controls .switcher{margin-block:8px 10px}
+  .controls .drive-mode{margin-bottom:9px}
+  .controls .enable-zone{padding-top:7px}
+  .controls .enable-zone .btn{height:36px}
+  .controls .enable-zone p{line-height:1.4}
+  .controls .usage{margin-bottom:5px}
+  .scene,.cameras{min-height:300px}
+  .velocities{padding:12px 0}
+  .velocities>div>div{margin-bottom:4px}
+}
+@media(max-height:712px){
+  .device-info .electrical{display:none}
+  .device-info .battery-fill{margin-bottom:0}
+  .controls .pad{padding-block:8px}
+  .controls .distance .pad button{height:46px}
+  .drive.distance .pad button>svg{width:18px;height:18px}
+  .controls .mm-input input{padding-block:4px}
+  .controls .end-effector{margin-top:9px}
+  .controls .axis-buttons{margin-block:9px}
+  .controls .axis-buttons button{height:30px}
+  .controls .rotation{line-height:1.3}
+  .controls .drive.distance .usage{display:none}
+}

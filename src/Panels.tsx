@@ -1,8 +1,12 @@
 import {Activity, BatteryFull, Box, Bot, Cable, CheckCircle2, ChevronRight, CircleAlert, Cpu, FileDown, Gauge, Lock, MonitorPlay, Move3d, Radio, Rotate3D, ShieldCheck, SlidersHorizontal, Wifi, X} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
-import {feedbackNames,fmt,fresh,type Status,type Entry,type Login} from './protocol'
+import {JointFeedback} from './JointFeedback'
+import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type Group} from './protocol'
 
-export function Device({s,host,demo,connect,simulate,diagnose}:{s:Status|null,host:string,demo:boolean,connect:()=>void,simulate:()=>void,diagnose:()=>void}){
+export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoints,onShowJoints}:{
+  s:Status|null,host:string,demo:boolean,simulate:()=>void,diagnose:()=>void,
+  group:Group,selectGroup:(g:Group)=>void,showJoints:boolean,onShowJoints:(v:boolean)=>void
+}){
   const b=fresh(s,'bms')?s?.data.feedback.bms:null
   const ok=(key:string)=>fresh(s,key)
   const systems=[
@@ -22,16 +26,18 @@ export function Device({s,host,demo,connect,simulate,diagnose}:{s:Status|null,ho
       <div className="electrical"><span>电压 <b>{fmt(b?.voltage)} V</b></span><span>电流 <b>{fmt(b?.current)} A</b></span></div>
     </section>
     <section className="panel side-panel systems">
-      <h2><Activity/>本体状态<button className="icon-btn push" onClick={diagnose} title="设备诊断" aria-label="查看设备诊断"><ChevronRight/></button></h2>
-      <div className="system-list">{systems.map(([label,Icon,healthy])=><div key={label}><Icon/>{label}
+      <h2 className="feedback-heading"><Activity/>
+        <button aria-pressed={showJoints} onClick={()=>onShowJoints(true)}>关节反馈</button>
+        <button aria-pressed={!showJoints} onClick={()=>onShowJoints(false)}>本体状态</button>
+      </h2>
+      {showJoints?<JointFeedback s={s} group={group} select={selectGroup}/>:<div className="system-list">{systems.map(([label,Icon,healthy])=><div key={label}><Icon/>{label}
         <span className={'push indicator '+(s?(healthy?'good':'warning'):'')}><i/>{s?(healthy?'在线':'异常'):'离线'}</span>
-      </div>)}</div>
+      </div>)}</div>}
       <div className="split-line"></div>
       <div className="system-end"><Radio/>遥控器<strong className="push">{s?.mode==null?'—':s.mode===5?'上位机 · 5':'模式 '+s.mode}</strong></div>
     </section>
     {s?<button className="panel alt-action" onClick={diagnose}><Cpu/>查看设备诊断<ChevronRight className="push"/></button>:
       <button className="panel alt-action" onClick={simulate}><MonitorPlay/>模拟练习<ChevronRight className="push"/></button>}
-    {!s&&<button className="mobile-connect" onClick={connect}>连接真机</button>}
   </aside>
 }
 
