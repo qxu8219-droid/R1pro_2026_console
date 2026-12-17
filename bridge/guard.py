@@ -241,6 +241,7 @@ class Jog:
         if abs(along - reference) > limit:
             raise Rejected(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
                            f"允许差 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
+        self.fields["displacement_mm"] = delta[self.axis]
         self.progress = min(.99, max(0., along / abs(mm)))
         return 1000 * math.dist(point, self.ee_goal), tolerance
 
@@ -506,7 +507,7 @@ class Guard:
             if refused is not None:
                 # No command for this target has been issued. Never auto-retry.
                 return refused, basis
-            fields = dict(arm=side, axis=axis, mm=mm)
+            fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0.)
             now = end
         self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik)
 
@@ -624,8 +625,10 @@ class Guard:
             self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
             self.step = None
         if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline):
-            self.complete(self.jog.key, self.jog.fields,
-                          "关节步进完成" if self.jog.key == "arm_jog" else "末端位移完成")
+            fields = self.jog.fields
+            message = ("关节步进完成" if self.jog.key == "arm_jog" else
+                       f"末端位移完成 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm")
+            self.complete(self.jog.key, fields, message)
             self.jog = None
         if self.grip:
             if now >= self.grip["until"]:

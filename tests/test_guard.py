@@ -452,6 +452,7 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.enabled)
         self.assertFalse(self.out[-1]["data"]["ee_step"]["active"])
         self.assertEqual(self.out[-1]["data"]["ee_step"]["progress"], 1)
+        self.assertAlmostEqual(self.out[-1]["data"]["ee_step"]["displacement_mm"], -10.)
         values = positions + [positions[-1]] * 4
         for limit in (0.15, 0.5, 2.5):
             values = [(b - a) / 0.02 for a, b in zip(values, values[1:])]

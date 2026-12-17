@@ -53,7 +53,11 @@ test('Distance steps respect speed, direction and abort, concurrent pulses canno
 
 test('Simulated end-effector move only offsets the selected coordinate, in millimetres',()=>{
   const s=start()
-  const r=simulate(simulate(s,{op:'ee',axis:'y',arm:'right',mm:-10},0),pulse,2000)
+  const first=simulate(s,{op:'ee',axis:'y',arm:'right',mm:-10},0)
+  assert.ok(first.exercise.duration >= 2.1875*1000*10/7.5)
+  const mid=simulate(first,pulse,first.exercise.duration/2)
+  assert.equal(mid.data.ee_step.displacement_mm,-5)
+  const r=simulate(mid,pulse,first.exercise.duration)
   assert.equal(r.data.ee_step.status,'done')
   assert.deepEqual(r.data.feedback.ee_right.pos,[.35,-.27,.91])
   assert.deepEqual(r.data.feedback.ee_left,s.data.feedback.ee_left)

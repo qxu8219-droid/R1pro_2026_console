@@ -33,7 +33,7 @@ export type Status = {
     joint_limits: Partial<Record<Group,Bounds>>,
     arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
-    ee_step:Motion & {arm?:Side,mm?:number,axis?:Axis,reason:string},
+    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,axis?:Axis,reason:string},
     grip:{active:boolean,until?:number}
   }
 }
@@ -125,7 +125,7 @@ function exerciseFrame(s:Status, now:number) {
     s.data.arm_jog={...phase,arm:cmd.arm,joint:cmd.joint,delta_deg:cmd.delta}
   }else if(cmd.op==='ee'){
     f[`ee_${cmd.arm}`].pos['xyz'.indexOf(cmd.axis)]=from+cmd.mm*progress/1000
-    s.data.ee_step={...phase,arm:cmd.arm,axis:cmd.axis,mm:cmd.mm,reason:''}
+    s.data.ee_step={...phase,arm:cmd.arm,axis:cmd.axis,mm:cmd.mm,displacement_mm:cmd.mm*progress,reason:''}
   }else{
     const v=140*u**3*(1-u)**3*cmd.mm/duration
     f.chassis={vx:cmd.dir==='forward'?v:cmd.dir==='back'?-v:0,
@@ -161,7 +161,7 @@ export function simulate(s:Status,c:Command,now=performance.now()):Status {
       if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s
       const d=c.op==='jog'?toRadians(Math.abs(c.delta)):0
       const duration=c.op==='step'?Math.max(750,2.1875*c.mm/c.speed):
-        c.op==='ee'?Math.max(850,100*Math.abs(c.mm)):
+        c.op==='ee'?Math.max(700,2.1875*1000*Math.abs(c.mm)/7.5):
         1000*Math.max(.7,2.1875*d/.15,Math.sqrt(7.514*d/.5),Math.cbrt(52.5*d/2.5))
       const from=c.op==='jog'?f[`arm_${c.arm}`].pos[c.joint-1]:
         c.op==='ee'?f[`ee_${c.arm}`].pos['xyz'.indexOf(c.axis)]:0

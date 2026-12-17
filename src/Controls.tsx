@@ -36,7 +36,7 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
   const amount=Math.round(current.progress*100)
   const label=current===step?`${directionNames[step.dir!]} · 估算 ${fmt(step.traveled_mm)} / ${step.mm} mm`:
     current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jog.delta_deg}°`:
-    `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${ee.mm} mm`
+    `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
   return <div className="motion-progress">
     <span>{label}</span><strong>{current.active?amount+'%':'已完成'}</strong>
     {current.active&&<progress aria-label="动作进度" value={amount} max="100"/>}
