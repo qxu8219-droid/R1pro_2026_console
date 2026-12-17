@@ -47,7 +47,10 @@ def _ros_pose(message):
 
 def _ros_chassis(message):
     v = message.twist
-    return dict(zip(("vx", "vy", "wz"), _ros_numbers([v.linear.x, v.linear.y, v.angular.z], 3)))
+    velocity = dict(zip(("vx", "vy", "wz"), _ros_numbers([v.linear.x, v.linear.y, v.angular.z], 3)))
+    stamp = message.header.stamp
+    velocity["stamp_s"] = stamp.sec + stamp.nanosec * 1e-9
+    return velocity
 
 
 def _ros_bms(message):
