@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  node scripts/check-repository.cjs message "$1"
+fi
