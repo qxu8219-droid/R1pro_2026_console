@@ -71,6 +71,7 @@
 .axis-buttons svg{width:16px}
 .end-effector p{font-size:12px;line-height:1.65;margin-bottom:16px}
 .motion-progress{display:grid;grid-template-columns:auto auto;align-items:center;gap:6px;color:#445673;font-size:12px;margin-bottom:9px}
+.motion-progress .offset-reading{grid-column:1/-1;color:#785016}
 .motion-progress strong{text-align:right;color:var(--blue)}
 .motion-progress progress{grid-column:1/-1;display:block;width:100%;height:5px;accent-color:var(--blue);border:0}
 .motion-progress progress::-webkit-progress-bar{background:#e5edf8;border-radius:4px}

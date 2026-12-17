@@ -186,17 +186,33 @@ async function main(){
     // A live tracking warning is neither a rejected plan nor a safety stop.
     await page.evaluate(()=>{
       const f=window.fixture
-      f.status.data.ee_step={active:true,status:'running',axis:'z',mm:5,arm:'left',progress:.032}
+      f.status.data.ee_step={active:true,status:'running',axis:'z',mm:5,arm:'left',progress:.032,displacement_mm:.16,lateral_mm:1.22}
       f.send()
       f.notice('warn','末端侧偏提醒 · 左臂 Z+5 mm · 侧偏约 1.22 mm（超过提醒线 1.00 mm），沿向 0.16 mm，仅提醒')
     })
     const onWarning=await calls('pulse')
     await page.waitForTimeout(800)
     assert.match(await reason(),/末端侧偏提醒/)
+    const feedback=page.locator('.motion-progress')
+    assert.match(await feedback.innerText(),/侧偏 1\.22 mm/)
+    await page.evaluate(()=>{
+      Object.assign(window.fixture.status.data.ee_step,{progress:.6,displacement_mm:3,lateral_mm:2.6})
+      window.fixture.send()
+    })
+    await feedback.getByText('侧偏 2.60 mm',{exact:true}).waitFor()
     assert.equal(await calls('stop'),0)
     assert.ok(await calls('pulse')>onWarning)
     assert.ok(await page.getByRole('button',{name:'上',exact:true}).isDisabled())
     assert.ok(await page.getByText('已使能',{exact:true}).isVisible())
+    await page.evaluate(()=>{
+      Object.assign(window.fixture.status.data.ee_step,{active:false,status:'done',progress:1,displacement_mm:5})
+      window.fixture.send()
+    })
+    await feedback.getByText('轴向到位',{exact:true}).waitFor()
+    assert.match(await feedback.innerText(),/侧偏 2\.60 mm/)
+    assert.equal(await calls('stop'),0)
+    assert.ok(await page.getByRole('button',{name:'上',exact:true}).isEnabled())
+    await click('上')
     await page.evaluate(()=>{
       window.fixture.status.data.ee_step={active:false,status:'idle',progress:0}
       window.fixture.notice('warn','未能确认零速和制动','stop_unconfirmed')

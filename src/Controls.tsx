@@ -38,7 +38,8 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
     current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jog.delta_deg}°`:
     `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
   return <div className="motion-progress">
-    <span>{label}</span><strong>{current.active?amount+'%':'已完成'}</strong>
+    <span>{label}</span><strong>{current.active?amount+'%':current===ee?'轴向到位':'已完成'}</strong>
+    {current===ee&&ee.lateral_mm!=null&&<span className="offset-reading">侧偏 {fmt(ee.lateral_mm,2)} mm</span>}
     {current.active&&<progress aria-label="动作进度" value={amount} max="100"/>}
   </div>
 }
@@ -67,7 +68,7 @@ function EndEffector({s,side,canMove,onStep,disabled}:{
         <strong>{axis.toUpperCase()}</strong>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,1)}><Plus/>{positive}</button>
       </div>)}</div>
-    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'七关节协同，保持目标朝向。请确认整个手臂活动范围安全。')}</p>
+    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'侧偏仅提示，不会自动停控。请观察整条手臂的运动范围。')}</p>
   </div>
 }
 

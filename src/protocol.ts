@@ -33,7 +33,7 @@ export type Status = {
     joint_limits: Partial<Record<Group,Bounds>>,
     arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
-    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,axis?:Axis,reason:string},
+    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string},
     grip:{active:boolean,until?:number}
   }
 }

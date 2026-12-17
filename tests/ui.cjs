@@ -84,7 +84,7 @@ async function main(){
     await btn('上').click()
     await page.locator('progress').waitFor()
     assert.ok(await btn('左臂').isDisabled())
-    await text('已完成')
+    await text('轴向到位')
     assert.ok((await page.locator('.xyz div').last().textContent()).includes('915.0'))
     await btn('夹爪').click()
     await btn('左夹爪').click()
