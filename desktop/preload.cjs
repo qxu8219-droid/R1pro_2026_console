@@ -1,0 +1,14 @@
+const {contextBridge,ipcRenderer} = require('electron')
+contextBridge.exposeInMainWorld('robot', {
+  defaults: () => ipcRenderer.invoke('robot-defaults'),
+  connect: options => ipcRenderer.send('connect',options),
+  disconnect: () => ipcRenderer.send('disconnect'),
+  command: cmd => ipcRenderer.send('command',cmd),
+  camera: id => ipcRenderer.invoke('camera',id),
+  model: () => ipcRenderer.invoke('model'),
+  listen: fn => {
+    const relay = (_, msg) => fn(msg)
+    ipcRenderer.on('robot',relay)
+    return () => ipcRenderer.removeListener('robot',relay)
+  }
+})

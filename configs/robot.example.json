@@ -1,0 +1,5 @@
+{
+  "host": "192.0.2.10",
+  "username": "operator",
+  "pin": "SHA256:<replace-with-verified-Ed25519-host-key-fingerprint>"
+}

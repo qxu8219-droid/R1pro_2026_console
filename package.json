@@ -1,0 +1,85 @@
+{
+  "name": "galaxea-console",
+  "productName": "R1 Console",
+  "version": "1.0.0",
+  "description": "R1 Pro 2026 operator console",
+  "author": "R1 Console Team",
+  "private": true,
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "start": "npm run build && electron .",
+    "test": "node --test tests/repository.test.cjs tests/transport.test.cjs && python3 -B -m unittest discover -s tests",
+    "package": "npm run build && electron-builder --publish never",
+    "test:ui": "node tests/ui.cjs",
+    "hooks:install": "git config --local core.hooksPath .githooks",
+    "check:repo": "node scripts/check-repository.cjs"
+  },
+  "build": {
+    "appId": "local.r1.console",
+    "files": [
+      "dist/**/*",
+      "desktop/**/*.cjs",
+      "bridge/*.py",
+      "!node_modules/cpu-features/**",
+      "!node_modules/nan/**",
+      "!node_modules/ssh2/lib/protocol/crypto/build/**"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "npmRebuild": false,
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility",
+      "maintainer": "R1 Console Team <local@localhost>",
+      "executableName": "r1-console",
+      "syncDesktopName": true
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.utilities",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "通过 SSH 连接已绑定的 R1 Pro 机器人以读取反馈和发送控制指令。"
+      }
+    },
+    "artifactName": "R1-Console-${version}-${os}-${arch}.${ext}",
+    "icon": "build/icon.png",
+    "compression": "normal"
+  },
+  "dependencies": {
+    "ssh2": "^1.17.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
+    "lucide-react": "^1.94.0",
+    "playwright-core": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  },
+  "homepage": "https://github.com/qxu8219-droid/R1pro_2026_console",
+  "desktopName": "r1-console.desktop",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qxu8219-droid/R1pro_2026_console.git"
+  }
+}
