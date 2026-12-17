@@ -178,7 +178,22 @@ async function main(){
     assert.match(await reason(),/目标不可达/)
     await click('上')
     assert.equal(await page.getByRole('alert').count(),0,'the next request clears the old rejection')
+    // A live tracking warning is neither a rejected plan nor a safety stop.
     await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.ee_step={active:true,status:'running',axis:'z',mm:5,arm:'left',progress:.032}
+      f.send()
+      f.notice('warn','末端侧偏提醒 · 左臂 Z+5 mm · 侧偏 1.22 mm > 1.00 mm，沿向 0.16 mm，仅提醒')
+    })
+    const onWarning=await calls('pulse')
+    await page.waitForTimeout(800)
+    assert.match(await reason(),/末端侧偏提醒/)
+    assert.equal(await calls('stop'),0)
+    assert.ok(await calls('pulse')>onWarning)
+    assert.ok(await page.getByRole('button',{name:'上',exact:true}).isDisabled())
+    assert.ok(await page.getByText('已使能',{exact:true}).isVisible())
+    await page.evaluate(()=>{
+      window.fixture.status.data.ee_step={active:false,status:'idle',progress:0}
       window.fixture.notice('warn','未能确认零速和制动','stop_unconfirmed')
       window.fixture.arm(false)
       window.fixture.notice('error','末端实际位移偏离目标路径')

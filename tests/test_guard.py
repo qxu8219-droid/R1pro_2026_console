@@ -571,7 +571,7 @@ class GuardTests(unittest.TestCase):
 
     def test_ee_newest_position_still_trips_corridor_even_with_older_good_pair(self):
         for point, label in [([-.001,0.,0.],"反向"),([.006,0.,0.],"越程"),
-                             ([0.,.0011,0.],"侧偏"),([.002,0.,0.],"进度")]:
+                             ([0.,.00151,0.],"侧偏"),([.002,0.,0.],"进度")]:
             with self.subTest(label=label):
                 self.b = FakeROS()
                 self.guard = self.create_guard("R1PRO", "2.4.0")
@@ -587,6 +587,101 @@ class GuardTests(unittest.TestCase):
                 self.assertIn(label, self.out[-1]["message"])
                 self.assertIn("mm",self.out[-1]["message"])
                 self.assertIn("X",self.out[-1]["message"])
+
+    def start_x_step(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.pulse()  # The first target is published from the verified rest pose.
+        return self.guard.jog
+
+    def lateral_warnings(self):
+        return [e for e in self.out if e.get("level") == "warn" and "侧偏" in e["message"]]
+
+    def test_transient_lateral_warning_continues_without_retry_or_disarm(self):
+        job = self.start_x_step()
+        for lateral in (.001, .00122, .00124, .0009, .00122):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"] = [.00016, 0., lateral]
+            self.pulse()
+            self.assertTrue(self.guard.enabled)
+            self.assertIs(self.guard.jog, job)
+        warnings = self.lateral_warnings()
+        self.assertEqual(len(warnings), 1)
+        for text in ("左臂", "X+5", "1.22 mm", "1.00 mm", "0.16 mm"):
+            self.assertIn(text, warnings[0]["message"])
+        self.assertNotIn("code", warnings[0])
+        for _ in range(100):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"] = [.005*job.command_fraction, 0., 0.]
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assertTrue(self.guard.enabled)
+        self.assertIn("ee_step", self.guard.completed)
+        self.assertEqual(self.ik.solve.call_count, 1)
+        self.assertNotIn(("brake", True), self.b.sent)
+        self.assertFalse(any(e.get("level") == "error" for e in self.out))
+
+    def test_severe_cross_track_error_still_stops_after_warning(self):
+        self.start_x_step()
+        self.b.fb["ee_left"]["pos"] = [.00016, .00122, 0.]
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.b.fb["ee_left"]["pos"] = [.00016, .00151, 0.]
+        self.pulse()
+        self.assert_released()
+        self.assertIn("侧偏", self.out[-1]["message"])
+        self.assertIn("1.50 mm", self.out[-1]["message"])
+        self.assertEqual(len(self.lateral_warnings()), 1)
+
+    def test_long_step_warning_scales_and_does_not_disable_stop(self):
+        self.arm()
+        self.command("ee", arm="right", axis="y", mm=-20)
+        self.pulse()
+        self.b.fb["ee_right"]["pos"] = [.002, -.0001, 0.]
+        self.pulse()
+        self.assertFalse(self.lateral_warnings())
+        self.b.fb["ee_right"]["pos"] = [.0025, -.0001, 0.]
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertEqual(len(self.lateral_warnings()), 1)
+        self.assertIn("右臂 Y-20 mm", self.lateral_warnings()[0]["message"])
+        self.command("stop")
+        self.assert_released()
+
+    def test_lateral_warning_cannot_hide_stalled_axis(self):
+        job = self.start_x_step()
+        for _ in range(90):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"] = [.00016, .00122, 0.]
+            self.pulse()
+            if self.guard.jog is None:
+                break
+        self.assert_released()
+        self.assertEqual(len(self.lateral_warnings()), 1)
+        self.assertIn("进度", self.out[-1]["message"])
+        self.assertLess(job.elapsed,job.duration)
+
+    def test_lateral_warning_does_not_mask_same_frame_progress_fault(self):
+        self.start_x_step()
+        self.b.fb["ee_left"]["pos"] = [.002, .00122, 0.]
+        self.pulse()
+        self.assert_released()
+        self.assertIn("进度", self.out[-1]["message"])
+        self.assertFalse(self.lateral_warnings())
+
+    def test_unresolved_lateral_error_cannot_be_reported_as_arrival(self):
+        job = self.start_x_step()
+        for _ in range(120):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"] = [.005*job.command_fraction, .00122, 0.]
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assert_released()
+        self.assertIn("未在限定时间", self.out[-1]["message"])
+        self.assertEqual(len(self.lateral_warnings()), 1)
+        self.assertFalse(any("末端位移完成" in e.get("message","") for e in self.out))
 
     def test_ee_inconsistent_fk_feedback_aborts(self):
         self.arm()

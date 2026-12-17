@@ -207,6 +207,7 @@ class Jog:
             self.last_pair = None
             self.last_fresh = now
             self.command_fraction = 0.
+            self.lateral_warned = False
             # A septic ramp peaks at 2.1875 times average speed. Bound the
             # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
             self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5)
@@ -218,15 +219,18 @@ class Jog:
         along = delta[self.axis] * (1 if mm > 0 else -1)
         lateral = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
         tolerance = max(.5, min(1.5, .15 * abs(mm)))
-        corridor = max(1., .1 * abs(mm))
+        # Keep the original warning line. The extra half millimetre applies
+        # only in transit; final 3D arrival tolerances stay unchanged.
+        lateral_warning = max(1., .1 * abs(mm))
+        lateral_stop = lateral_warning + .5
         # Always check the latest actual point, even when pairing selects a
         # slightly older measurement. Never use FK as a substitute for feedback.
         if along < -tolerance:
             raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm")
         if along > abs(mm) + tolerance:
             raise Rejected(f"末端越程 · {label} · 沿向 {along:.2f} mm > {abs(mm)+tolerance:.2f} mm")
-        if lateral > corridor:
-            raise Rejected(f"末端侧偏 · {label} · 侧偏 {lateral:.2f} mm > {corridor:.2f} mm，沿向 {along:.2f} mm")
+        if lateral > lateral_stop:
+            raise Rejected(f"末端侧偏停控 · {label} · 侧偏 {lateral:.2f} mm > {lateral_stop:.2f} mm，沿向 {along:.2f} mm")
         pair = matched_tip(sample, self.side, self.ik, at_rest=not self.commanded)
         stamp = pair["stamp"]
         if self.last_pair is not None and (stamp < self.last_pair or now-self.last_fresh >= .1):
@@ -243,9 +247,13 @@ class Jog:
                            f"允许差 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
         self.fields["displacement_mm"] = delta[self.axis]
         self.progress = min(.99, max(0., along / abs(mm)))
-        return 1000 * math.dist(point, self.ee_goal), tolerance
+        notice = None
+        if lateral > lateral_warning and not self.lateral_warned:
+            notice = (f"末端侧偏提醒 · {label} · 侧偏 {lateral:.2f} mm > {lateral_warning:.2f} mm，"
+                      f"沿向 {along:.2f} mm，仅提醒")
+        return 1000 * math.dist(point, self.ee_goal), tolerance, notice
 
-    def publish(self, bridge, sample, now, clock, deadline):
+    def publish(self, bridge, sample, now, clock, deadline, send):
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
         if (not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.40
@@ -268,8 +276,9 @@ class Jog:
             self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
         close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
+        notice = None
         if self.ee_goal is not None:
-            error, tolerance = self.check_path(ee_position(sample, self.side), sample, now)
+            error, tolerance, notice = self.check_path(ee_position(sample, self.side), sample, now)
             self.command_fraction = scale
             # Never send an extra point if the numerical check stalled after
             # the guard validated this tick, even if the earlier sample was good.
@@ -290,6 +299,10 @@ class Jog:
         self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
         self.last = pose
+        # Emit only after all safety checks and the publication succeeded.
+        if notice:
+            self.lateral_warned = True
+            send(event("warn", notice))
         if u == 1:
             # The first goal publication supplies the baseline. Each standstill
             # observation thereafter requires fresh frames on every relevant stream.
@@ -624,7 +637,7 @@ class Guard:
         if self.step and self.step.done:
             self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
             self.step = None
-        if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline):
+        if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send):
             fields = self.jog.fields
             message = ("关节步进完成" if self.jog.key == "arm_jog" else
                        f"末端位移完成 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm")
