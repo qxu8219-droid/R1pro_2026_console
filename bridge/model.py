@@ -3,6 +3,7 @@ import json
 import pathlib
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 root = pathlib.Path.home() / "galaxea/sdk/r1pro_urdf/share/r1pro_urdf"
@@ -21,4 +22,8 @@ if len(meshes) > 80 or sum(meshes.values()) > 48 * 1024**2 or max(meshes.values(
     raise ValueError("Model exceeds size limits")
 print(json.dumps(dict(urdf=xml, sizes=meshes)), flush=True)
 for name in meshes:
-    sys.stdout.buffer.write((root / "meshes" / name).read_bytes())
+    # Leave room for the separate telemetry channel on the same SSH connection.
+    with (root / "meshes" / name).open("rb") as mesh:
+        while chunk := mesh.read(65536):
+            sys.stdout.buffer.write(chunk)
+            time.sleep(.009)

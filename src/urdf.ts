@@ -1,35 +1,88 @@
 import * as THREE from 'three'
+import type {ModelData, Status} from './protocol'
 
-type Pose = {
+export type Pose = {
   left: number[]
   right: number[]
   torso: number[]
   gripLeft: number
   gripRight: number
 }
-type ModelData = { urdf: string, meshes: Record<string, Uint8Array> }
 type Driver = (pose: Pose) => void
+export type LiveRobot = { group: THREE.Group, update: Driver }
 
 const MiB = 1024 * 1024
+const required = ['arm_left', 'arm_right', 'torso', 'gripper_left', 'gripper_right']
+
+// Keep the remaining lifetime of the oldest observation. Repainting the UI
+// or completing a model download must never refresh an old measurement.
+export function measuredPose(s: Status, received: number) {
+  const {feedback:f, ros} = s.data
+  if (!ros.online || s.data.dry_run) return null
+  let age = 0
+  for (const key of required) {
+    const value = ros.feedback_age_s[key]
+    if (value == null || !Number.isFinite(value) || value < 0 || value >= .35) return null
+    age = Math.max(age, value)
+  }
+  const left = f.arm_left?.pos, right = f.arm_right?.pos, torso = s.torso
+  const gripLeft = f.gripper_left?.pos, gripRight = f.gripper_right?.pos
+  if (!Array.isArray(torso) || torso.length !== 4 ||
+      !Array.isArray(left) || left.length !== 7 || !Array.isArray(right) || right.length !== 7 ||
+      ![...left, ...right, ...torso, gripLeft, gripRight].every(Number.isFinite)) return null
+  return {pose:{left, right, torso, gripLeft, gripRight}, expires:received + 350 - age * 1000}
+}
+
+export function samePose(a:Pose, b:Pose) {
+  return a.gripLeft === b.gripLeft && a.gripRight === b.gripRight &&
+    a.left.every((v,i) => v === b.left[i]) && a.right.every((v,i) => v === b.right[i]) &&
+    a.torso.every((v,i) => v === b.torso[i])
+}
+
+export function interpolate(from:Pose, to:Pose, t:number): Pose {
+  const mix = (a:number, b:number) => a + (b - a) * THREE.MathUtils.clamp(t, 0, 1)
+  const angles = (a:number[], b:number[]) => a.map((v,i) => mix(v,b[i]))
+  return {left:angles(from.left,to.left), right:angles(from.right,to.right),
+    torso:angles(from.torso,to.torso), gripLeft:mix(from.gripLeft,to.gripLeft),
+    gripRight:mix(from.gripRight,to.gripRight)}
+}
 
 // Read only binary STL vertices. Validate the triangle count before allocating,
 // and rebuild the normals from the winding instead of trusting the file.
-function readSTL(bytes: Uint8Array) {
+async function readSTL(bytes: Uint8Array, signal: AbortSignal) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const count = view.byteLength >= 84 ? view.getUint32(80, true) : 0
   if (!count || 84 + count * 50 !== view.byteLength) throw new Error('STL 文件格式或长度无效')
   const positions = new Float32Array(count * 9)
+  const normals = new Float32Array(count * 9)
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3()
+  const normal = new THREE.Vector3()
+  const bounds = new THREE.Box3()
   for (let face = 0; face < count; face++) {
+    // Large meshes must not monopolize the renderer's IPC/heartbeat loop.
+    if (face && face % 32768 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      signal.throwIfAborted()
+    }
     const start = 84 + face * 50 + 12
     for (let j = 0; j < 9; j++) {
       const value = view.getFloat32(start + j * 4, true)
       if (!Number.isFinite(value) || Math.abs(value) > 4) throw new Error('STL 顶点坐标无效')
       positions[face * 9 + j] = value
     }
+    const off = face * 9
+    a.fromArray(positions,off)
+    b.fromArray(positions,off+3)
+    c.fromArray(positions,off+6)
+    bounds.expandByPoint(a).expandByPoint(b).expandByPoint(c)
+    THREE.Triangle.getNormal(a,b,c,normal)
+    for(let j=0; j<9; j+=3) normal.toArray(normals,off+j)
   }
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-  geometry.computeVertexNormals()
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  geometry.boundingBox = bounds
+  geometry.boundingSphere = bounds.getBoundingSphere(new THREE.Sphere())
   return geometry
 }
 
@@ -96,7 +149,8 @@ function bindJoint(joint: Element, link: THREE.Group): Driver | undefined {
   }
 }
 
-export function loadRobot({ urdf, meshes }: ModelData): { group: THREE.Group, update: Driver } {
+export async function loadRobot({ urdf, meshes }: ModelData, signal: AbortSignal): Promise<LiveRobot> {
+  signal.throwIfAborted()
   if (typeof urdf !== 'string' || urdf.length > 256 * 1024 || /<!DOCTYPE|<!ENTITY|<\?xml-stylesheet/i.test(urdf)) {
     throw new Error('URDF 文件无效或超出大小限制')
   }
@@ -111,6 +165,8 @@ export function loadRobot({ urdf, meshes }: ModelData): { group: THREE.Group, up
 
   const material = makeMaterials()
   const groups = new Map<string, THREE.Group>()
+  const geometry = new Map<string, THREE.BufferGeometry>()
+  let lastYield = performance.now()
   let total = 0
   for (const link of Array.from(links)) {
     const name = link.getAttribute('name')
@@ -129,7 +185,13 @@ export function loadRobot({ urdf, meshes }: ModelData): { group: THREE.Group, up
       if (!ArrayBuffer.isView(buffer) || buffer.BYTES_PER_ELEMENT !== 1) throw new Error('模型缺少 ' + file)
       total += buffer.byteLength
       if (total > 48 * MiB || buffer.byteLength > 16 * MiB) throw new Error('模型超出大小限制')
-      const part = new THREE.Mesh(readSTL(buffer), material(name))
+      if (performance.now() - lastYield > 6) {
+        await new Promise(resolve => setTimeout(resolve, 0))
+        signal.throwIfAborted()
+        lastYield = performance.now()
+      }
+      if (!geometry.has(file)) geometry.set(file, await readSTL(buffer, signal))
+      const part = new THREE.Mesh(geometry.get(file), material(name))
       part.name = file
       part.castShadow = part.receiveShadow = true
       setOrigin(part, visual)

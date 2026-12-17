@@ -12,7 +12,7 @@
     "start": "npm run build && electron .",
     "test": "node --test tests/repository.test.cjs tests/transport.test.cjs && python3 -B -m unittest discover -s tests",
     "package": "npm run build && electron-builder --publish never",
-    "test:ui": "node tests/ui.cjs",
+    "test:ui": "node tests/ui.cjs && node tests/viewport.cjs",
     "hooks:install": "git config --local core.hooksPath .githooks",
     "check:repo": "node scripts/check-repository.cjs"
   },
