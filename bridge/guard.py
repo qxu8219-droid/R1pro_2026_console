@@ -189,6 +189,7 @@ class Jog:
         self.settled = 0
         self.settle_frames = None
         self.commanded = False
+        self.hold_pose = None
         self.fields = fields
         self.key = "ee_step" if ee_start is not None else "arm_jog"
         self.axis_goal = None
@@ -206,7 +207,7 @@ class Jog:
             self.last_pair = None
             self.last_fresh = now
             self.command_fraction = 0.
-            self.lateral_warned = False
+            self.lateral_warned = self.progress_warned = False
             # A septic ramp peaks at 2.1875 times average speed. Bound the
             # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
             self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5)
@@ -237,17 +238,75 @@ class Jog:
         # feedback with the previous command on the same Cartesian axis.
         reference = self.command_fraction * abs(mm)
         limit = max(1.5, .2 * abs(mm))
-        if abs(along - reference) > limit:
-            raise Rejected(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
-                           f"允许差 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
         self.fields["displacement_mm"] = delta[self.axis]
         self.fields["lateral_mm"] = lateral
         self.progress = min(.99, max(0., along / abs(mm)))
-        notice = None
+        notices = []
         if lateral > lateral_warning and not self.lateral_warned:
-            notice = (f"末端侧偏提醒 · {label} · 侧偏约 {lateral:.2f} mm（超过提醒线 {lateral_warning:.2f} mm），"
-                      f"沿向 {along:.2f} mm，仅提醒")
-        return 1000 * abs(point[self.axis] - self.axis_goal), tolerance, notice
+            notices.append(f"末端侧偏提醒 · {label} · 侧偏约 {lateral:.2f} mm（超过提醒线 {lateral_warning:.2f} mm），"
+                           f"沿向 {along:.2f} mm，仅提醒")
+            self.lateral_warned = True
+        if self.hold_pose is None and abs(along - reference) > limit and not self.progress_warned:
+            notices.append(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
+                           f"提醒线 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
+            self.progress_warned = True
+        return 1000 * abs(point[self.axis] - self.axis_goal), tolerance, notices
+
+    def settle_shortfall(self, bridge, sample, now, error, paired_error, notices, send):
+        """End only this EE step. Never keep chasing the unreachable goal."""
+        fb = sample["data"]["feedback"]["arm_" + self.side]
+        pos = fb["pos"]
+        pair = sample["aligned"][self.side]
+        first = self.hold_pose is None
+        if first:
+            # Capture the measured pose once. Re-reading a moving pose as a
+            # new command every tick would follow drift instead of holding.
+            if not all(lo <= q <= hi for q, (lo, hi) in zip(pos, self.limits)):
+                raise Rejected("关节反馈超出限位，无法保持")
+            self.hold_pose = list(pos)
+            self.hold_started = now
+            self.settle_frames = None
+            self.settled = 0
+        elapsed = now - self.hold_started
+        # These checks concern motion *after* the hold, independent of the
+        # unreachable goal. A stationary arm can be arbitrarily short of it.
+        moving = max(map(abs, fb["vel"])) >= .05
+        if elapsed >= .20 and max(separation(pos, self.hold_pose),
+                                   separation(pair["pos"], self.hold_pose)) > math.radians(.3):
+            raise Rejected("保持后关节偏离实测停留姿态")
+        point = ee_position(sample, self.side)
+        drifting = self.settle_frames is not None and (
+            separation(pos, self.rest_joints) > .0015
+            or separation(pair["pos"], self.rest_joints) > .0015
+            or math.dist(point, self.rest_point) > .0005
+            or math.dist(pair["point"], self.rest_point) > .0005)
+        if elapsed >= 1. and (moving or drifting):
+            raise Rejected("保持后仍检测到运动，无法确认停稳")
+        if elapsed < .20:
+            bridge.arm(self.side, self.hold_pose, .08)
+            self.commanded = True
+            self.last = self.hold_pose
+        if first:
+            notices.append(f"末端本步未到位 · 轴向误差 {error:.2f} mm，配对误差 {paired_error:.2f} mm，"
+                           "已结束目标跟踪，保持使能")
+        if notices:
+            send(event("warn", " · ".join(notices)))
+        # Keep the motion interlock until the prior setpoint's DDS lifespan
+        # has elapsed and three distinct observations confirm rest.
+        if elapsed < .15 or moving:
+            self.settle_frames = None
+            self.settled = 0
+            return False
+        frames = (sample["frames"]["arm_" + self.side], sample["frames"]["ee_" + self.side], self.last_pair)
+        if self.settle_frames is None or drifting:
+            self.rest_joints = list(pos)
+            self.rest_point = point
+            self.settle_frames = frames
+            self.settled = 0
+        elif all(new > old for new, old in zip(frames, self.settle_frames)):
+            self.settled += 1
+            self.settle_frames = frames
+        return self.settled >= 3
 
     def publish(self, bridge, sample, now, clock, deadline, send):
         fb = sample["data"]["feedback"]["arm_" + self.side]
@@ -265,17 +324,16 @@ class Jog:
         if u > .5:
             scale = 1 - scale
         pose = [a + d * scale for a, d in zip(self.start, self.offset)]
-        if dt < 0 or separation(pose, self.last) > dt * JOG_SPEED + 1e-12:
+        if dt < 0 or (self.hold_pose is None and separation(pose, self.last) > dt * JOG_SPEED + 1e-12):
             raise Rejected("单帧关节变化超过速度限制")
         if self.axis_goal is None:
             j = self.fields["joint"] - 1
             self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
         close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
-        notice = None
+        notices = []
         if self.axis_goal is not None:
-            error, tolerance, notice = self.check_path(ee_position(sample, self.side), sample, now)
-            self.command_fraction = scale
+            error, tolerance, notices = self.check_path(ee_position(sample, self.side), sample, now)
             # Never send an extra point if the numerical check stalled after
             # the guard validated this tick, even if the earlier sample was good.
             end = clock()
@@ -288,18 +346,17 @@ class Jog:
             paired_error = 1000 * abs(pair["point"][self.axis] - self.axis_goal)
             close = (close and max(error, paired_error) <= tolerance
                      and separation(pair["pos"], self.target) < math.radians(.3))
-        if now - self.started > self.duration + 0.6:
-            if self.axis_goal is not None:
-                raise Rejected(f"末端未在限定时间内停稳，轴向误差 {error:.2f} mm，"
-                               f"配对轴向误差 {paired_error:.2f} mm")
+            if self.hold_pose is not None or now - self.started > self.duration + .6:
+                return self.settle_shortfall(bridge, sample, now, error, paired_error, notices, send)
+            self.command_fraction = scale
+        elif now - self.started > self.duration + .6:
             raise Rejected("关节步进超时")
         self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
         self.last = pose
         # Emit only after all safety checks and the publication succeeded.
-        if notice:
-            self.lateral_warned = True
-            send(event("warn", notice))
+        if notices:
+            send(event("warn", " · ".join(notices)))
         if u == 1:
             # The first goal publication supplies the baseline. Each standstill
             # observation thereafter requires fresh frames on every relevant stream.
@@ -431,7 +488,8 @@ class Guard:
                    for key in ("step", "arm_jog", "ee_step")}
         motions.update(self.completed)
         if self.jog:
-            motions[self.jog.key] = dict(active=True, status="running", progress=self.jog.progress,
+            phase = "holding" if self.jog.hold_pose is not None else "running"
+            motions[self.jog.key] = dict(active=True, status=phase, progress=self.jog.progress,
                                          **self.jog.fields)
         if self.step:
             motions["step"] = dict(active=True, status="running", progress=self.step.progress,
@@ -634,13 +692,26 @@ class Guard:
         if self.step and self.step.done:
             self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
             self.step = None
-        if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send):
-            fields = self.jog.fields
-            message = ("关节步进完成" if self.jog.key == "arm_jog" else
-                       f"末端轴向到位 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm，"
-                       f"侧偏 {fields['lateral_mm']:.2f} mm")
-            self.complete(self.jog.key, fields, message)
-            self.jog = None
+        if self.jog:
+            job = self.jog
+            was_holding = job.hold_pose is not None
+            finished = job.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send)
+            if job.hold_pose is not None and not was_holding:
+                self.next_report = 0
+            if finished:
+                fields = job.fields
+                if job.hold_pose is not None:
+                    self.completed[job.key] = dict(active=False, status="incomplete",
+                                                   progress=job.progress, **fields)
+                    self.next_report = 0
+                    self.send(event("info", f"末端已停稳 · 本步未确认到位 · {fields['axis'].upper()} "
+                                            f"反馈 {fields['displacement_mm']:+.2f} mm，侧偏 {fields['lateral_mm']:.2f} mm"))
+                else:
+                    message = ("关节步进完成" if job.key == "arm_jog" else
+                               f"末端轴向到位 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm，"
+                               f"侧偏 {fields['lateral_mm']:.2f} mm")
+                    self.complete(job.key, fields, message)
+                self.jog = None
         if self.grip:
             if now >= self.grip["until"]:
                 self.grip = None

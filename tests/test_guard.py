@@ -570,8 +570,7 @@ class GuardTests(unittest.TestCase):
                 self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_ee_newest_position_still_trips_axial_guards_even_with_older_good_pair(self):
-        for point, label in [([-.001,0.,0.],"反向"),([.006,0.,0.],"越程"),
-                             ([.002,0.,0.],"进度")]:
+        for point, label in [([-.001,0.,0.],"反向"),([.006,0.,0.],"越程")]:
             with self.subTest(label=label):
                 self.b = FakeROS()
                 self.guard = self.create_guard("R1PRO", "2.4.0")
@@ -656,26 +655,74 @@ class GuardTests(unittest.TestCase):
         self.command("stop")
         self.assert_released()
 
-    def test_lateral_warning_cannot_hide_stalled_axis(self):
+    def run_short_step(self, along=.00016, lateral=.00122, until_hold=False):
         job = self.start_x_step()
-        for _ in range(90):
+        for _ in range(155):
             self.b.fb["arm_left"]["pos"] = job.last.copy()
-            self.b.fb["ee_left"]["pos"] = [.00016, .00122, 0.]
+            self.b.fb["ee_left"]["pos"] = [along * job.command_fraction, lateral, 0.]
             self.pulse()
             if self.guard.jog is None:
                 break
-        self.assert_released()
-        self.assertEqual(len(self.lateral_warnings()), 1)
-        self.assertIn("进度", self.out[-1]["message"])
-        self.assertLess(job.elapsed,job.duration)
+            if until_hold and self.out[-1].get("data", {}).get("ee_step", {}).get("status") == "holding":
+                break
+        return job
 
-    def test_lateral_warning_does_not_mask_same_frame_progress_fault(self):
-        self.start_x_step()
+    def assert_incomplete(self):
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(self.b.opened)
+        self.lock.return_value.close.assert_not_called()
+        self.assertNotIn(("brake", True), self.b.sent)
+        self.assertIsNone(self.guard.jog)
+        result = self.out[-1]["data"]["ee_step"]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertFalse(result["active"])
+        self.assertEqual(result["reason"], "")
+        self.assertLess(result["progress"], 1)
+        self.assertFalse(any(e.get("level") == "error" or "轴向到位" in e.get("message", "")
+                             for e in self.out))
+        return result
+
+    def test_progress_warning_and_timeout_preserve_session_for_next_request(self):
+        job = self.run_short_step()
+        result = self.assert_incomplete()
+        self.assertAlmostEqual(result["displacement_mm"], .16)
+        self.assertAlmostEqual(result["lateral_mm"], 1.22)
+        self.assertAlmostEqual(result["progress"], .032)
+        warnings = [e["message"] for e in self.out if e.get("level") == "warn"]
+        for name in ("进度偏差", "侧偏提醒", "未到位"):
+            self.assertEqual(sum(name in notice for notice in warnings), 1)
+        self.assertEqual(self.ik.solve.call_count, 1)
+        previous = sum(m[0] == "arm" for m in self.b.sent)
+        for _ in range(20):
+            self.pulse()
+        self.assertEqual(sum(m[0] == "arm" for m in self.b.sent), previous)
+        self.assertTrue(self.guard.enabled)
+        new_pose = self.b.fb["arm_left"]["pos"].copy()
+        new_pose[0] += .002
+        self.b.fb["arm_left"]["pos"] = new_pose
+        self.ik.solve.return_value = [v + .005 for v in new_pose]
+        self.command("ee", arm="left", axis="z", mm=1)
+        self.assertIsNot(self.guard.jog, job)
+        self.assertEqual(self.ik.solve.call_args.args[1], new_pose)
+        self.assertTrue(self.guard.jog)
+        self.assertNotIn("ee_step", self.guard.completed)
+
+    def test_same_frame_progress_and_lateral_warnings_are_not_fatal(self):
+        job = self.start_x_step()
         self.b.fb["ee_left"]["pos"] = [.002, .00122, 0.]
         self.pulse()
-        self.assert_released()
-        self.assertIn("进度", self.out[-1]["message"])
-        self.assertFalse(self.lateral_warnings())
+        self.assertTrue(self.guard.enabled)
+        warnings = " ".join(e["message"] for e in self.out if e.get("level") == "warn")
+        self.assertIn("进度偏差", warnings)
+        self.assertIn("侧偏提醒", warnings)
+        for _ in range(120):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"] = [.005*job.command_fraction, 0., 0.]
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assertEqual(self.guard.completed["ee_step"]["status"], "done")
+        self.assertTrue(self.guard.enabled)
 
     def test_residual_lateral_offset_does_not_trigger_settling_timeout(self):
         for offset_mm in (.9, 1.22, 1.51, 5.):
@@ -717,18 +764,131 @@ class GuardTests(unittest.TestCase):
         self.assertAlmostEqual(result["displacement_mm"], -5.)
         self.assertAlmostEqual(result["lateral_mm"], 5.)
 
-    def test_axial_shortfall_still_times_out_with_lateral_warning(self):
-        job = self.start_x_step()
-        for _ in range(120):
-            self.b.fb["arm_left"]["pos"] = job.last.copy()
-            self.b.fb["ee_left"]["pos"] = [.004*job.command_fraction, .002, 0.]
+    def test_shortfall_without_large_progress_deviation_is_incomplete(self):
+        self.run_short_step(along=.004, lateral=.002)
+        result = self.assert_incomplete()
+        self.assertAlmostEqual(result["progress"], .8)
+        self.assertTrue(any("未到位" in e.get("message","") for e in self.out))
+
+    def test_timeout_uses_one_fixed_hold_and_requires_fresh_stationary_feedback(self):
+        job = self.run_short_step(until_hold=True)
+        self.assertTrue(self.guard.enabled)
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["status"], "holding")
+        hold = self.b.sent[-1]
+        self.assertEqual(hold[0], "arm")
+        self.assertEqual(hold[3], .08)
+        self.b.fb["arm_left"]["vel"][0] = .06
+        for i in range(16):
+            self.b.fb["arm_left"]["pos"][0] = hold[2][0] + i*.0001
+            self.pulse()
+        self.assertIs(self.guard.jog, job)
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(all(m == hold for m in self.b.sent if m[0]=="arm" and m[3]==.08))
+        self.b.fb["arm_left"]["vel"][0] = 0.
+        for _ in range(12):
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assert_incomplete()
+
+    def test_drift_after_hold_is_not_a_healthy_shortfall(self):
+        job = self.run_short_step(until_hold=True)
+        first = list(job.last)
+        for i in range(36):
+            self.b.fb["arm_left"]["pos"][0] = first[0]+i*.0007
+            self.b.fb["arm_left"]["vel"][0] = .06
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assert_released()
+        self.assertIn("保持", self.out[-1]["message"])
+
+    def test_active_motion_during_hold_never_unlocks_next_command(self):
+        self.run_short_step(until_hold=True)
+        for i in range(75):
+            self.b.fb["arm_left"]["vel"][0] = .075 if i%2 else -.075
+            self.pulse()
+            self.assertNotIn("ee_step",self.guard.completed)
+            if not self.guard.enabled:
+                break
+        self.assert_released()
+        self.assertIn("保持", self.out[-1]["message"])
+
+    def test_late_lateral_warning_still_appears_while_waiting_for_rest(self):
+        self.run_short_step(along=.004, lateral=0., until_hold=True)
+        self.b.fb["ee_left"]["pos"] = [.003, .002, 0.]
+        self.pulse()
+        self.assertEqual(len(self.lateral_warnings()),1)
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(any("进度偏差" in x.get("message","") for x in self.out))
+
+    def test_real_hold_follows_measurement_and_not_timed_out_target(self):
+        self.arm()
+        self.ik.solve.return_value = [.018, 0., 0., 0., 0., 0., 0.]
+        self.command("ee",arm="right",axis="y",mm=-5)
+        for _ in range(140):
+            self.b.fb["ee_right"]["pos"]=[.00122,-.00016,0.]
             self.pulse()
             if self.guard.jog is None:
                 break
+        result=self.assert_incomplete()
+        self.assertAlmostEqual(result["displacement_mm"],-.16)
+        sent = [m for m in self.b.sent if m[0]=="arm"]
+        first_hold = next(i for i,m in enumerate(sent) if m[3] == .08)
+        self.assertTrue(all(m[2]==[0.]*7 and m[3]==.08 for m in sent[first_hold:]))
+
+    def test_slow_oscillation_after_hold_is_not_a_settled_pose(self):
+        job = self.run_short_step(until_hold=True)
+        for i in range(90):
+            # Low velocity alone is not enough to claim a stationary endpoint.
+            self.b.fb["arm_left"]["pos"][0] = job.last[0] + (-1)**i*.001
+            self.b.fb["arm_left"]["vel"][0] = (-1)**i*.04
+            self.pulse()
+            self.assertNotIn("ee_step", self.guard.completed)
+            if not self.guard.enabled:
+                break
         self.assert_released()
-        self.assertIn("轴向误差", self.out[-1]["message"])
-        self.assertEqual(len(self.lateral_warnings()), 1)
-        self.assertNotIn("ee_step",self.guard.completed)
+        self.assertIn("保持", self.out[-1]["message"])
+
+    def test_failed_hold_cannot_release_busy_as_a_normal_shortfall(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        job = self.guard.jog
+        publish = self.b.arm
+
+        def fail_hold(side, pose, speed):
+            if speed == .08:
+                raise RuntimeError("hold failed")
+            return publish(side, pose, speed)
+
+        self.b.arm = fail_hold
+        with self.assertRaisesRegex(RuntimeError, "hold failed"):
+            for _ in range(120):
+                self.b.fb["arm_left"]["pos"] = job.last.copy()
+                self.pulse()
+        self.assert_released()
+        self.assertNotIn("ee_step", self.guard.completed)
+        self.assertEqual(self.out[-1]["code"], "stop_unconfirmed")
+
+    def test_timeout_does_not_hide_feedback_failure_or_operator_stop(self):
+        for fault in ("stop", "stale", "heartbeat"):
+            with self.subTest(fault=fault):
+                self.b = FakeROS()
+                self.out.clear()
+                self.lock.reset_mock()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.run_short_step(until_hold=True)
+                self.assertTrue(self.guard.enabled)
+                if fault == "stop":
+                    self.command("stop")
+                elif fault == "stale":
+                    self.b.ros["feedback_age_s"]["ee_left"] = .12
+                    self.pulse()
+                else:
+                    self.b.advance(.36)
+                    self.guard.tick()
+                self.assert_released()
 
     def test_ee_inconsistent_fk_feedback_aborts(self):
         self.arm()
@@ -1005,18 +1165,18 @@ class GuardTests(unittest.TestCase):
         self.pulse()
         self.assert_released()
 
-    def test_ee_feedback_must_match_joint_motion(self):
+    def test_progress_warning_does_not_mask_joint_tracking_failure(self):
         self.arm()
         self.command("ee", arm="left", axis="x", mm=10)
-        job = self.guard.jog
         for _ in range(100):
             self.pulse()
-            if self.guard.jog is None:
-                break
-            self.b.fb["arm_left"]["pos"] = self.guard.jog.last
+            self.b.fb["arm_left"]["pos"] = self.guard.jog.last.copy()
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(any("进度偏差" in m.get("message", "") for m in self.out))
+        self.b.fb["arm_left"]["pos"][0] += .04
+        self.pulse()
         self.assert_released()
-        self.assertIn("末端", self.out[-1]["message"])
-        self.assertLess(job.elapsed, job.duration)
+        self.assertIn("关节跟踪异常", self.out[-1]["message"])
 
     def test_ee_rejects_unconfirmed_frame(self):
         self.arm()
