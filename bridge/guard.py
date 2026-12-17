@@ -226,6 +226,9 @@ class Jog:
         if along < -tolerance:
             raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm")
         if along > abs(mm) + tolerance:
+            # Never turn an out-of-bounds reading into a farther target.
+            if self.commanded and self.hold_pose is None:
+                self.hold_pose = self.last.copy()
             raise Rejected(f"末端越程 · {label} · 沿向 {along:.2f} mm > {abs(mm)+tolerance:.2f} mm")
         pair = matched_tip(sample, self.side, self.ik, at_rest=not self.commanded)
         stamp = pair["stamp"]
@@ -380,8 +383,15 @@ class Jog:
                 or separation(pos, self.last) > 0.035):
             # Do not chase an implausible reading during cancellation.
             return False
-        hold = [max(lo, min(hi, p)) for (lo, hi), p in zip(self.limits, pos)]
-        bridge.arm(self.side, hold, 0.08)
+        # During cancellation subsequent observations may invalidate a hold,
+        # but must never move its setpoint. Preserve any existing anchor.
+        if self.hold_pose is None:
+            if not all(lo <= p <= hi for (lo, hi), p in zip(self.limits, pos)):
+                return False
+            self.hold_pose = list(pos)
+        if separation(self.hold_pose, pos) > .035:
+            return False
+        bridge.arm(self.side, self.hold_pose, 0.08)
         return True
 
 
@@ -412,17 +422,19 @@ class Guard:
             # Only publish after our session actually took control. Repeat for
             # ~200 ms to cover DDS delivery before destroying the publishers.
             if self.enabled:
+                holding = self.jog is not None and self.jog.commanded
                 for _ in range(10):
                     for action in (lambda: self.bridge.drive(*ZERO), lambda: self.bridge.brake(True)):
                         try:
                             action()
                         except Exception:
                             failed = True
-                    if self.jog and self.jog.commanded:
+                    if holding:
                         try:
-                            if not self.jog.hold(self.bridge):
-                                failed = True
+                            holding = self.jog.hold(self.bridge)
                         except Exception:
+                            holding = False
+                        if not holding:
                             failed = True
                     self.sleep(PERIOD)
         finally:

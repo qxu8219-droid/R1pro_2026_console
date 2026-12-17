@@ -359,6 +359,71 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(sum(m[0] == "arm" for m in self.b.sent), 1)
         self.assertTrue(any(m.get("level") == "warn" for m in self.out))
 
+    def test_stop_repeats_one_measured_snapshot_even_if_the_arm_drifts(self):
+        self.arm()
+        self.command("jog", arm="right", joint=4, delta=1)
+        self.pulse()
+        self.b.fb["arm_right"]["pos"][3] = .001
+        def drift(dt):
+            self.b.advance(dt)
+            self.b.fb["arm_right"]["pos"][3] += .00025
+        self.guard.sleep = drift
+        self.command("stop")
+        self.assert_released()
+        holds = [m[2] for m in self.b.sent if m[0] == "arm" and m[3] == .08]
+        self.assertEqual(len(holds), 10)
+        self.assertTrue(all(q[3] == .001 for q in holds))
+
+    def test_stop_never_anchors_from_a_later_frame_after_bad_feedback(self):
+        for cycle in (0, 3):
+            with self.subTest(cycle=cycle):
+                self.b = FakeROS()
+                self.lock.reset_mock()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.command("jog", arm="right", joint=4, delta=1)
+                self.pulse()
+                ages = self.b.ros["feedback_age_s"]
+                calls = 0
+                def update(dt):
+                    nonlocal calls
+                    calls += 1
+                    ages["arm_right"] = .18 if calls == cycle else .01
+                    self.b.advance(dt)
+                ages["arm_right"] = .18 if cycle == 0 else .01
+                self.guard.sleep = update
+                self.command("stop")
+                self.assert_released()
+                holds = [m for m in self.b.sent if m[0] == "arm" and m[3] == .08]
+                self.assertEqual(len(holds), cycle)
+                self.assertTrue(any(m.get("code")=="stop_unconfirmed" for m in self.out))
+
+    def test_overshoot_reuses_last_sent_pose_not_beyond_goal_measurement(self):
+        self.arm()
+        self.command("ee", arm="right", axis="z", mm=-5)
+        self.pulse()
+        last = self.guard.jog.last.copy()
+        def sink(dt):
+            self.b.advance(dt)
+            self.b.fb["arm_right"]["pos"][3] += .00045
+        self.guard.sleep = sink
+        self.b.fb["arm_right"]["pos"][3] += .002
+        self.b.fb["ee_right"]["pos"] = [0., 0., -.00578]
+        self.pulse()
+        self.assert_released()
+        self.assertIn("越程", self.out[-1]["message"])
+        holds = [m[2] for m in self.b.sent if m[0] == "arm" and m[3] == .08]
+        self.assertEqual(holds, [last] * 10)
+
+    def test_manual_stop_during_shortfall_keeps_existing_anchor(self):
+        job = self.run_short_step(until_hold=True)
+        hold = job.hold_pose.copy()
+        self.b.fb["arm_left"]["pos"][3] += .001
+        self.command("stop")
+        self.assert_released()
+        self.assertTrue(all(m[2] == hold for m in self.b.sent if m[0]=="arm" and m[3]==.08))
+
     def test_chassis_motion_aborts_grip(self):
         self.arm()
         self.command("grip", arm="right", delta=-2)
