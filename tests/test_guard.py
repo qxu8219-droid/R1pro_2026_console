@@ -389,9 +389,9 @@ class GuardTests(unittest.TestCase):
                 def update(dt):
                     nonlocal calls
                     calls += 1
-                    ages["arm_right"] = .18 if calls == cycle else .01
+                    ages["arm_right"] = .125 if calls == cycle else .01
                     self.b.advance(dt)
-                ages["arm_right"] = .18 if cycle == 0 else .01
+                ages["arm_right"] = .125 if cycle == 0 else .01
                 self.guard.sleep = update
                 self.command("stop")
                 self.assert_released()
@@ -423,6 +423,32 @@ class GuardTests(unittest.TestCase):
         self.command("stop")
         self.assert_released()
         self.assertTrue(all(m[2] == hold for m in self.b.sent if m[0]=="arm" and m[3]==.08))
+
+    def test_stop_before_path_check_does_not_capture_overshooting_pose(self):
+        self.arm()
+        self.command("ee", arm="right", axis="z", mm=-5)
+        self.pulse()
+        anchor = self.guard.jog.last.copy()
+        self.b.fb["arm_right"]["pos"][3] += .002
+        self.b.fb["ee_right"]["pos"][2] = -.0058
+        self.command("stop")
+        self.assert_released()
+        self.assertEqual([m[2] for m in self.b.sent if m[0] == "arm" and m[3] == .08], [anchor] * 10)
+
+    def test_stop_rechecks_limits_even_when_already_holding(self):
+        upper = guard.LIMITS["left"][3][1]
+        self.b.fb["arm_left"]["pos"][3] = upper - .001
+        self.arm()
+        self.command("jog", arm="left", joint=4, delta=-1)
+        self.pulse()
+        def drift(dt):
+            self.b.advance(dt)
+            self.b.fb["arm_left"]["pos"][3] = upper + .001
+        self.guard.sleep = drift
+        self.command("stop")
+        self.assert_released()
+        self.assertEqual(sum(m[0] == "arm" and m[3] == .08 for m in self.b.sent), 1)
+        self.assertTrue(any(m.get("code") == "stop_unconfirmed" for m in self.out))
 
     def test_chassis_motion_aborts_grip(self):
         self.arm()
@@ -602,6 +628,117 @@ class GuardTests(unittest.TestCase):
             self.assertAlmostEqual(job.progress, min(.99, ratio), delta=.01)
         self.assertIsNone(self.guard.jog)
         self.assertEqual(self.out[-1]["data"]["ee_step"]["status"], "done")
+
+    def approaching_ee_goal(self, side="right", axis="z", mm=-5):
+        self.arm()
+        # Synthetic, in-range target. Advance at the reference until about
+        # two thirds of the translation, then simulate a leading actuator.
+        self.ik.solve.return_value = [.0001, .002, .001, .02, .001, -.018, .005]
+        self.command("ee", arm=side, axis=axis, mm=mm)
+        job = self.guard.jog
+        index = "xyz".index(axis)
+        for _ in range(70):
+            self.b.fb["arm_" + side]["pos"] = job.last.copy()
+            self.b.fb["ee_" + side]["pos"][index] = mm * job.command_fraction / 1000
+            self.pulse()
+            self.assertTrue(self.guard.enabled)
+            if job.command_fraction >= .65:
+                return job
+        self.fail("synthetic motion never reached the test starting position")
+
+    def test_leading_tip_freezes_last_sent_target_before_advancing_again(self):
+        job = self.approaching_ee_goal()
+        anchor = job.last.copy()
+        before = len(self.b.sent)
+        for i in range(32):
+            self.b.fb["arm_right"]["pos"] = [a + .35 * (b-a) for a, b in zip(anchor, job.target)]
+            self.b.fb["ee_right"]["pos"][2] = -.0043 if not i else -.00485
+            self.pulse()
+            self.assertTrue(self.guard.enabled)
+            if i < 16:
+                self.assertIs(self.guard.jog, job)
+                self.assertNotIn("ee_step", self.guard.completed)
+            if not self.guard.jog:
+                break
+        holds = [m for m in self.b.sent[before:] if m[0] == "arm"]
+        self.assertGreaterEqual(len(holds), 9)
+        self.assertTrue(all(m[2] == anchor and m[3] == .08 for m in holds))
+        self.assertEqual(self.guard.completed["ee_step"]["status"], "done")
+        self.assertNotIn(("brake", True), self.b.sent)
+
+    def test_early_hold_observes_delayed_overshoot_and_never_chases_it(self):
+        job = self.approaching_ee_goal()
+        anchor, before = job.last.copy(), len(self.b.sent)
+        for along in [4.30, 4.61, 4.96, 5.24, 5.57, 5.78]:
+            self.b.fb["arm_right"]["pos"][3] += .0004
+            self.b.fb["ee_right"]["pos"][2] = -along/1000
+            self.pulse()
+        self.assert_released()
+        self.assertIn("越程", self.out[-1]["message"])
+        self.assertNotIn("ee_step", self.guard.completed)
+        holds = [m for m in self.b.sent[before:] if m[0] == "arm"]
+        self.assertGreaterEqual(len(holds), 10)
+        self.assertTrue(all(m[2] == anchor and m[3] == .08 for m in holds))
+
+    def test_stop_preempts_early_arrival_without_advancing_the_anchor(self):
+        job = self.approaching_ee_goal()
+        anchor = job.last.copy()
+        self.b.fb["arm_right"]["pos"][3] += .002
+        self.b.fb["ee_right"]["pos"][2] = -.0043
+        self.command("stop")
+        self.assert_released()
+        self.assertEqual([m[2] for m in self.b.sent if m[0] == "arm" and m[3] == .08], [anchor] * 10)
+
+    def test_slow_drift_toward_overshoot_does_not_unlock_early_hold(self):
+        job = self.approaching_ee_goal()
+        anchor = job.last.copy()
+        for i in range(19):
+            self.b.fb["arm_right"]["pos"] = [a + .35 * (b-a) for a, b in zip(anchor, job.target)]
+            self.b.fb["arm_right"]["pos"][3] += .0001 * i
+            self.b.fb["arm_right"]["vel"][3] = .00476
+            self.b.fb["ee_right"]["pos"][2] = -.0043 if not i else -(4.89 + .05*i)/1000
+            self.pulse()
+            self.assertNotIn("ee_step", self.guard.completed)
+        self.assert_released()
+        self.assertIn("越程", self.out[-1]["message"])
+
+    def test_early_hold_requires_agreement_with_paired_feedback_to_finish_at_goal(self):
+        job = self.approaching_ee_goal()
+        self.b.fb["arm_right"]["pos"] = [a + .35 * (b-a) for a, b in zip(job.last, job.target)]
+        self.b.fb["ee_right"]["pos"][2] = -.0043
+        self.b.fixed_alignment = True
+        pair = self.b.sample["aligned"]["right"]
+        for _ in range(30):
+            pair.update(pos=self.b.fb["arm_right"]["pos"].copy(), stamp=self.b.now, point=[0., 0., -.0042])
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assert_incomplete()
+
+    def test_leading_positive_axis_does_not_restart_after_settling_short(self):
+        job = self.approaching_ee_goal("left", "x", 5)
+        anchor, before = job.last.copy(), len(self.b.sent)
+        for i in range(125):
+            self.b.fb["arm_left"]["pos"] = anchor.copy()
+            self.b.fb["ee_left"]["pos"][0] = .00445 if not i else .0037
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assert_incomplete()
+        self.assertTrue(all(m[2] == anchor for m in self.b.sent[before:] if m[0] == "arm"))
+        self.assertEqual(self.ik.solve.call_count, 1)
+
+    def test_on_reference_movement_does_not_latch_on_first_in_tolerance_frame(self):
+        job = self.approaching_ee_goal()
+        for _ in range(55):
+            self.b.fb["arm_right"]["pos"] = job.last.copy()
+            self.b.fb["ee_right"]["pos"][2] = -.005 * job.command_fraction
+            self.pulse()
+            if not self.guard.jog:
+                break
+        self.assertAlmostEqual(job.command_fraction, 1.)
+        self.assertIsNone(job.hold_pose)
+        self.assertEqual(self.guard.completed["ee_step"]["status"], "done")
 
     def test_ee_throttles_reference_for_millimetre_steps(self):
         self.arm()

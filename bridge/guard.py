@@ -190,6 +190,7 @@ class Jog:
         self.settle_frames = None
         self.commanded = False
         self.hold_pose = None
+        self.hold_arrived = False
         self.fields = fields
         self.key = "ee_step" if ee_start is not None else "arm_jog"
         self.axis_goal = None
@@ -197,6 +198,7 @@ class Jog:
             self.ee_start = ee_start
             self.axis = "xyz".index(fields["axis"])
             self.axis_goal = ee_start[self.axis] + fields["mm"] / 1000
+            self.tolerance = max(.5, min(1.5, .15 * abs(fields["mm"])))
         # Max absolute derivatives of 35u^4 - 84u^5 + 70u^6 - 20u^7.
         # One duration for all axes. Speed, acceleration and jerk vanish at both ends.
         self.duration = max(0.7, 2.1875 * peak / JOG_SPEED, math.sqrt(7.514 * peak / JOG_ACCEL),
@@ -212,13 +214,21 @@ class Jog:
             # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
             self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5)
 
+    def leading_at_goal(self, along):
+        # Feedback can enter the target band well before the ramp finishes.
+        # A small lead on an otherwise tracking trajectory is ordinary jitter.
+        distance = abs(self.fields["mm"])
+        return (self.commanded and self.command_fraction < 1
+                and along >= distance - self.tolerance
+                and along - self.command_fraction * distance >= .5 * self.tolerance)
+
     def check_path(self, point, sample, now):
         mm = self.fields["mm"]
         label = f"{'左' if self.side == 'left' else '右'}臂 {self.fields['axis'].upper()}{mm:+d} mm"
         delta = [(x - x0) * 1000 for x, x0 in zip(point, self.ee_start)]
         along = delta[self.axis] * (1 if mm > 0 else -1)
         lateral = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
-        tolerance = max(.5, min(1.5, .15 * abs(mm)))
+        tolerance = self.tolerance
         # Cross-track distance is telemetry only, including during settling.
         lateral_warning = max(1., .1 * abs(mm))
         # Always check the latest actual point, even when pairing selects a
@@ -253,43 +263,47 @@ class Jog:
             notices.append(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
                            f"提醒线 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
             self.progress_warned = True
-        return 1000 * abs(point[self.axis] - self.axis_goal), tolerance, notices
+        return abs(along - abs(mm)), self.leading_at_goal(along), notices
 
-    def settle_shortfall(self, bridge, sample, now, error, paired_error, notices, send):
-        """End only this EE step. Never keep chasing the unreachable goal."""
+    def settle_hold(self, bridge, sample, now, error, paired_error, ahead, close, notices, send):
+        """Latch once, then monitor the real arm independently of the ramp."""
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
         pair = sample["aligned"][self.side]
         first = self.hold_pose is None
         if first:
-            # Capture the measured pose once. Re-reading a moving pose as a
-            # new command every tick would follow drift instead of holding.
-            if not all(lo <= q <= hi for q, (lo, hi) in zip(pos, self.limits)):
-                raise Rejected("关节反馈超出限位，无法保持")
-            self.hold_pose = list(pos)
+            self.early_hold = ahead
+            self.hold_pose = self.last.copy() if ahead else list(pos)
             self.hold_started = now
             self.settle_frames = None
-            self.settled = 0
+            self.settled = self.goal_frames = 0
         elapsed = now - self.hold_started
-        # These checks concern motion *after* the hold, independent of the
-        # unreachable goal. A stationary arm can be arbitrarily short of it.
+        # Check motion relative to the fixed hold independently of the goal.
         moving = max(map(abs, fb["vel"])) >= .05
-        if elapsed >= .20 and max(separation(pos, self.hold_pose),
-                                   separation(pair["pos"], self.hold_pose)) > math.radians(.3):
-            raise Rejected("保持后关节偏离实测停留姿态")
+        hold_error = max(separation(pos, self.hold_pose), separation(pair["pos"], self.hold_pose))
+        if elapsed >= .20 and hold_error > math.radians(.3):
+            raise Rejected(f"保持后关节偏离固定目标 · 最大偏差 {math.degrees(hold_error):.3f}° > 0.300°")
         point = ee_position(sample, self.side)
         drifting = self.settle_frames is not None and (
             separation(pos, self.rest_joints) > .0015
             or separation(pair["pos"], self.rest_joints) > .0015
             or math.dist(point, self.rest_point) > .0005
-            or math.dist(pair["point"], self.rest_point) > .0005)
+            or math.dist(pair["point"], self.rest_point) > .0005
+            # Slow axial drift can stay below the joint speed threshold
+            # while still crossing the overshoot boundary in the next tick.
+            or (self.early_hold and any(abs(p[self.axis] - self.rest_point[self.axis]) > .0002
+                                        for p in (point, pair["point"]))))
         if elapsed >= 1. and (moving or drifting):
             raise Rejected("保持后仍检测到运动，无法确认停稳")
         if elapsed < .20:
             bridge.arm(self.side, self.hold_pose, .08)
             self.commanded = True
             self.last = self.hold_pose
-        if first:
+        if first and self.early_hold:
+            send(event("info", f"末端反馈提前进入目标范围 · {self.fields['axis'].upper()} "
+                               f"反馈 {self.fields['displacement_mm']:+.2f} mm，"
+                               f"固定上一帧目标（参考 {self.command_fraction * self.fields['mm']:+.2f} mm），等待停稳"))
+        elif first:
             notices.append(f"末端本步未到位 · 轴向误差 {error:.2f} mm，配对误差 {paired_error:.2f} mm，"
                            "已结束目标跟踪，保持使能")
         if notices:
@@ -298,18 +312,33 @@ class Jog:
         # has elapsed and three distinct observations confirm rest.
         if elapsed < .15 or moving:
             self.settle_frames = None
-            self.settled = 0
+            self.settled = self.goal_frames = 0
             return False
         frames = (sample["frames"]["arm_" + self.side], sample["frames"]["ee_" + self.side], self.last_pair)
         if self.settle_frames is None or drifting:
             self.rest_joints = list(pos)
             self.rest_point = point
             self.settle_frames = frames
-            self.settled = 0
+            self.rest_since = now
+            self.settled = self.goal_frames = 0
         elif all(new > old for new, old in zip(frames, self.settle_frames)):
             self.settled += 1
+            self.goal_frames += 1
             self.settle_frames = frames
-        return self.settled >= 3
+        if not close:
+            self.goal_frames = 0
+        if self.settled < 3:
+            return False
+        if self.early_hold:
+            # Observe beyond the final hold publication and its DDS lifetime.
+            # Require a stable window as well as distinct fresh goal samples.
+            if elapsed < .35 or now - self.rest_since < .16:
+                return False
+            self.hold_arrived = self.goal_frames >= 3
+            if not self.hold_arrived:
+                send(event("warn", f"末端本步未到位 · 轴向误差 {error:.2f} mm，配对误差 {paired_error:.2f} mm，"
+                                   "已停稳，保持使能"))
+        return True
 
     def publish(self, bridge, sample, now, clock, deadline, send):
         fb = sample["data"]["feedback"]["arm_" + self.side]
@@ -317,6 +346,8 @@ class Jog:
         if (not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.40
                 or separation(self.last, pos) > (0.035 if self.commanded else 0.0015)):
             raise Rejected("关节跟踪异常")
+        if not all(lo <= q <= hi for q, (lo, hi) in zip(pos, self.limits)):
+            raise Rejected("关节反馈超出限位，无法保持")
         # Do not catch up after a delayed tick. The timeout runs on real time.
         dt = min(PERIOD, now - self.last_tick)
         self.last_tick = now
@@ -332,11 +363,11 @@ class Jog:
         if self.axis_goal is None:
             j = self.fields["joint"] - 1
             self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
-        close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
+        close = (separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
         notices = []
         if self.axis_goal is not None:
-            error, tolerance, notices = self.check_path(ee_position(sample, self.side), sample, now)
+            error, ahead, notices = self.check_path(ee_position(sample, self.side), sample, now)
             # Never send an extra point if the numerical check stalled after
             # the guard validated this tick, even if the earlier sample was good.
             end = clock()
@@ -347,10 +378,10 @@ class Jog:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             pair = sample["aligned"][self.side]
             paired_error = 1000 * abs(pair["point"][self.axis] - self.axis_goal)
-            close = (close and max(error, paired_error) <= tolerance
+            close = (close and max(error, paired_error) <= self.tolerance
                      and separation(pair["pos"], self.target) < math.radians(.3))
-            if self.hold_pose is not None or now - self.started > self.duration + .6:
-                return self.settle_shortfall(bridge, sample, now, error, paired_error, notices, send)
+            if self.hold_pose is not None or ahead or now - self.started > self.duration + .6:
+                return self.settle_hold(bridge, sample, now, error, paired_error, ahead, close, notices, send)
             self.command_fraction = scale
         elif now - self.started > self.duration + .6:
             raise Rejected("关节步进超时")
@@ -375,20 +406,30 @@ class Jog:
         return self.settled >= 3
 
     def hold(self, bridge):
-        data = bridge.snapshot()["data"]
+        sample = bridge.snapshot()
+        data = sample["data"]
         key = "arm_" + self.side
         pos = data["feedback"][key]["pos"]
         age = data["ros"]["feedback_age_s"][key]
-        if (not vector(pos, 7) or not number(age) or not 0 <= age <= 0.15
-                or separation(pos, self.last) > 0.035):
+        if (not vector(pos, 7) or not number(age) or not 0 <= age < .10
+                or not sample.get("frames", {}).get(key)
+                or separation(pos, self.last) > 0.035
+                or not all(lo <= p <= hi for (lo, hi), p in zip(self.limits, pos))):
             # Do not chase an implausible reading during cancellation.
             return False
         # During cancellation subsequent observations may invalidate a hold,
         # but must never move its setpoint. Preserve any existing anchor.
         if self.hold_pose is None:
-            if not all(lo <= p <= hi for (lo, hi), p in zip(self.limits, pos)):
-                return False
-            self.hold_pose = list(pos)
+            anchor = pos
+            if self.axis_goal is not None:
+                # A manual stop or a watchdog can preempt check_path entirely.
+                # Never relabel a beyond-goal measurement as a new setpoint.
+                point = ee_position(sample, self.side)
+                mm = self.fields["mm"]
+                along = (point[self.axis] - self.ee_start[self.axis]) * 1000 * (1 if mm > 0 else -1)
+                if along >= abs(mm) or self.leading_at_goal(along):
+                    anchor = self.last
+            self.hold_pose = list(anchor)
         if separation(self.hold_pose, pos) > .035:
             return False
         bridge.arm(self.side, self.hold_pose, 0.08)
@@ -712,7 +753,7 @@ class Guard:
                 self.next_report = 0
             if finished:
                 fields = job.fields
-                if job.hold_pose is not None:
+                if job.hold_pose is not None and not job.hold_arrived:
                     self.completed[job.key] = dict(active=False, status="incomplete",
                                                    progress=job.progress, **fields)
                     self.next_report = 0
