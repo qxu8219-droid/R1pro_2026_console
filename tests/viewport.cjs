@@ -94,7 +94,10 @@ async function main(){
     }
     await badge('外观示意')
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),0)
-    const idle = await silhouette()
+    // On a cold software GPU the first screenshot can still be blank.
+    // Use the same bounded frame retries as the disconnect check below.
+    let idle = await silhouette()
+    for(let i=0;i<5&&idle<=100;i++)idle=await silhouette()
     assert.ok(idle>100,'the initial model should be painted')
     await page.evaluate(()=>window.fixture.start())
     await waitRequest(1)
