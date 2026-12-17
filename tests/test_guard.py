@@ -39,6 +39,13 @@ class FakeROS:
                 self.frames[key] += 1
 
     def snapshot(self):
+        if not getattr(self, "fixed_alignment", False):
+            self.sample["aligned"] = {
+                side: {"pos": self.fb["arm_" + side]["pos"].copy(),
+                       "point": self.fb["ee_" + side]["pos"].copy(),
+                       "torso": (self.sample["torso"] or []).copy(), "stamp": self.now,
+                       "skew_ms": 0.1, "age": .005} for side in ("left", "right")
+            }
         return self.sample
 
     def open(self):
@@ -75,6 +82,9 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         self.ik = Mock(reason="", limits={})
         self.ik.solve.return_value = [0.03, -0.01, 0.04, 0.01, 0.02, -0.05, 0.01]
+        # Synthetic FK for guard tests. Drive agreement independently by
+        # overriding this return path in the mismatch regressions.
+        self.ik.tip_position.side_effect = lambda side, q, torso: self.b.fb["ee_" + side]["pos"].copy()
         self.step = Mock(dir="left", mm=40, progress=0.0, traveled_mm=0.0, done=False)
         self.step.update.return_value = (0.0, 0.025, 0.0)
         for name, obj in [("ArmKinematics", self.ik), ("DistanceStep", self.step)]:
@@ -429,7 +439,7 @@ class GuardTests(unittest.TestCase):
         self.ik.solve.assert_called_once_with("left", [0.0] * 7, "x", -10, [0.0] * 4)
         target = self.ik.solve.return_value
         positions = [0.0] * 4
-        while self.guard.jog and len(positions) < 100:
+        while self.guard.jog and len(positions) < 240:
             self.b.advance(0.02)
             self.command("pulse", dir="stop", speed=0.03)
             pose = [m for m in self.b.sent if m[0] == "arm"][-1][2]
@@ -471,7 +481,7 @@ class GuardTests(unittest.TestCase):
                 else:
                     self.command("ee", arm="left", axis="x", mm=10)
                 job = self.guard.jog
-                for _ in range(90):
+                for _ in range(200):
                     self.b.fb["arm_left"]["pos"] = job.last.copy()
                     if stream == "ee_left":
                         self.b.fb[stream]["pos"][0] = .01 * job.last[5] / job.target[5]
@@ -502,6 +512,157 @@ class GuardTests(unittest.TestCase):
                 self.assertFalse(self.guard.enabled)
                 self.assertIn("末端", self.out[-1]["message"])
                 self.assertEqual(sum(m[0] == "arm" and m[3] == guard.JOG_SPEED for m in self.b.sent), 1)
+
+    def test_ee_measures_translation_in_cartesian_space_not_joint_projection(self):
+        self.arm()
+        # Different joint response rates can leave a large joint projection
+        # error even if feedback, FK and commanded tip motion all agree.
+        self.ik.solve.return_value = [.004, 0., 0., .009, 0., -.009, 0.]
+        self.ik.tip_position.side_effect = lambda side, q, torso: [q[0]*1.25, 0., 0.]
+        self.command("ee", arm="left", axis="x", mm=5)
+        job = self.guard.jog
+        self.assertIsNotNone(job)
+        for _ in range(200):
+            before = job.last.copy()
+            ratio = before[0]/.004
+            before[3] -= .0075*math.sin(math.pi*ratio)
+            before[5] += .0075*math.sin(math.pi*ratio)
+            self.b.fb["arm_left"]["pos"] = before
+            self.b.fb["ee_left"]["pos"] = [.005*ratio, 0., 0.]
+            self.pulse()
+            self.assertTrue(self.guard.enabled, self.out[-1])
+            if self.guard.jog is None:
+                break
+            self.assertAlmostEqual(job.progress, min(.99, ratio), delta=.01)
+        self.assertIsNone(self.guard.jog)
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["status"], "done")
+
+    def test_ee_throttles_reference_for_millimetre_steps(self):
+        self.arm()
+        self.command("ee", arm="left", axis="z", mm=-5)
+        self.assertGreaterEqual(self.guard.jog.duration, 2.1875*5/7.5)
+
+    def test_ee_wrong_model_or_missing_pair_fails_before_first_command(self):
+        for problem in ("absolute", "missing", "age", "skew", "bad_pos", "empty_stamp"):
+            with self.subTest(problem=problem):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.b.fixed_alignment = True
+                if problem == "absolute":
+                    self.ik.tip_position.side_effect = lambda *args: [.075, 0., 0.]
+                else:
+                    self.ik.tip_position.side_effect = lambda *args: [0., 0., 0.]
+                    if problem == "missing":
+                        self.b.sample["aligned"]["left"] = None
+                    elif problem == "age":
+                        self.b.sample["aligned"]["left"]["age"] = .11
+                    elif problem == "bad_pos":
+                        self.b.sample["aligned"]["left"]["pos"] = [math.nan] * 7
+                    elif problem == "empty_stamp":
+                        self.b.sample["aligned"]["left"]["stamp"] = 0
+                    else:
+                        self.b.sample["aligned"]["left"]["skew_ms"] = 16.
+                self.command("ee", arm="left", axis="x", mm=5)
+                self.assertFalse(self.guard.enabled)
+                self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_ee_newest_position_still_trips_corridor_even_with_older_good_pair(self):
+        for point, label in [([-.001,0.,0.],"反向"),([.006,0.,0.],"越程"),
+                             ([0.,.0011,0.],"侧偏"),([.002,0.,0.],"进度")]:
+            with self.subTest(label=label):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.command("ee",arm="left",axis="x",mm=5)
+                self.pulse()
+                self.b.fixed_alignment = True
+                self.ik.tip_position.side_effect = lambda *_: [0., 0., 0.]  # previously aligned point
+                self.b.fb["ee_left"]["pos"] = point
+                self.pulse()
+                self.assertFalse(self.guard.enabled)
+                self.assertIn(label, self.out[-1]["message"])
+                self.assertIn("mm",self.out[-1]["message"])
+                self.assertIn("X",self.out[-1]["message"])
+
+    def test_ee_inconsistent_fk_feedback_aborts(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.pulse()
+        self.ik.tip_position.side_effect = lambda *args: [.003, 0., 0.]
+        self.pulse()
+        self.assert_released()
+        self.assertIn("正解",self.out[-1]["message"])
+
+    def test_stale_pair_cannot_allow_motion_to_continue(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.b.fixed_alignment = True
+        for _ in range(6):
+            self.pulse()
+        self.assert_released()
+
+    def test_no_ee_motion_on_inconsistent_anchor_or_changed_alignment(self):
+        for case in ("older_pair", "lost_while_solving", "lost_on_refusal"):
+            with self.subTest(case=case):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.b.fixed_alignment = True
+                self.ik.tip_position.side_effect = lambda *_: [0., 0., 0.]
+                def lose(*args):
+                    self.b.sample["aligned"]["left"] = None
+                    if case == "lost_on_refusal":
+                        raise IKPlanRejected("无解")
+                    return [.01] * 7
+                self.ik.solve.side_effect = None
+                if case == "older_pair":
+                    self.b.fb["ee_left"]["pos"][0] = .005
+                else:
+                    self.ik.solve.side_effect = lose
+                self.command("ee", arm="left", axis="x", mm=5)
+                self.assertFalse(self.guard.enabled)
+                self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_slow_fk_cannot_outlive_feedback_or_watchdog(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        self.ik.tip_position.side_effect = lambda *_: self.b.advance(.41) or [0.,0.,0.]
+        self.pulse()
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" and m[3] == guard.JOG_SPEED for m in self.b.sent))
+
+    def test_jog_requires_source_frame_before_first_command(self):
+        self.arm()
+        self.b.frames.pop("arm_left")
+        self.command("jog", arm="left", joint=3, delta=1)
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_three_fresh_but_not_yet_settled_pairs_never_confirm_done(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=5)
+        job = self.guard.jog
+        for _ in range(120):
+            self.b.fb["arm_left"]["pos"] = job.last.copy()
+            self.b.fb["ee_left"]["pos"][0] = .005 * job.last[5] / job.target[5]
+            self.pulse()
+            if job.elapsed >= job.duration:
+                break
+        self.b.fixed_alignment = True
+        pair = self.b.sample["aligned"]["left"]
+        pair.update(age=.08, point=[.001, 0., 0.], pos=job.start)
+        self.b.fb["arm_left"]["pos"] = list(job.target)
+        self.b.fb["ee_left"]["pos"] = [.005, 0., 0.]
+        self.ik.tip_position.side_effect = lambda *args: [.001, 0., 0.]
+        for _ in range(3):
+            pair["stamp"] += .02
+            self.pulse()
+        self.assertNotIn("ee_step", self.guard.completed)
+        self.assertEqual(job.settled,0)
 
     def test_feedback_frame_numbers_are_not_in_status(self):
         self.assertNotIn("frames", json.dumps(self.out[-1]))

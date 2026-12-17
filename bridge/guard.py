@@ -144,9 +144,35 @@ def ee_position(sample, side):
     return list(pos)
 
 
+def matched_tip(sample, side, kinematics, at_rest=False):
+    """Compare one coherent estimate with the SDK, never mix unrelated frames."""
+    pair = sample.get("aligned", {}).get(side)
+    if (not pair or not number(pair.get("age")) or not 0 <= pair["age"] < .1
+            or not number(pair.get("skew_ms")) or not 0 <= pair["skew_ms"] <= 10
+            or not number(pair.get("stamp")) or pair["stamp"] <= 0
+            or not vector(pair.get("point"), 3) or not vector(pair.get("pos"), 7)
+            or not vector(pair.get("torso"), 4)):
+        raise Rejected("末端、关节和躯干反馈未同步，请检查源时间戳")
+    if at_rest and (math.dist(ee_position(sample, side), pair["point"]) > .0005
+                    or separation(sample["torso"], pair["torso"]) > .0015
+                    or separation(sample["data"]["feedback"]["arm_" + side]["pos"], pair["pos"]) > .0015):
+        raise Rejected("末端起点与同步反馈不一致，请等待机械臂静止")
+    try:
+        tip = kinematics.tip_position(side, pair["pos"], pair["torso"])
+    except ValueError as exc:
+        raise Rejected("末端正解不可用 · " + str(exc)) from exc
+    if not vector(tip, 3):
+        raise Rejected("末端正解数据无效")
+    diff = math.dist(tip, pair["point"]) * 1000
+    if diff > 1.0:
+        raise Rejected(f"末端正解与反馈差 {diff:.2f} mm > 1.00 mm，"
+                       f"配对时差 {pair['skew_ms']:.1f} ms，请检查模型和反馈")
+    return pair
+
+
 class Jog:
     """Synchronized joint trajectory for both a single axis and a solved end pose."""
-    def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None):
+    def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None, ik=None):
         if not vector(target, 7):
             raise Rejected("机械臂目标无效")
         for q, goal, (lo, hi) in zip(start, target, limits):
@@ -176,21 +202,49 @@ class Jog:
         self.duration = max(0.7, 2.1875 * peak / JOG_SPEED, math.sqrt(7.514 * peak / JOG_ACCEL),
                             (52.5 * peak / JOG_JERK) ** (1 / 3))
 
-    def check_path(self, point):
+        if self.ee_goal is not None:
+            self.ik = ik
+            self.last_pair = None
+            self.last_fresh = now
+            self.command_fraction = 0.
+            # A septic ramp peaks at 2.1875 times average speed. Bound the
+            # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
+            self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5)
+
+    def check_path(self, point, sample, now):
         mm = self.fields["mm"]
+        label = f"{'左' if self.side == 'left' else '右'}臂 {self.fields['axis'].upper()}{mm:+d} mm"
         delta = [(x - x0) * 1000 for x, x0 in zip(point, self.ee_start)]
         along = delta[self.axis] * (1 if mm > 0 else -1)
         lateral = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
         tolerance = max(.5, min(1.5, .15 * abs(mm)))
-        # Permit a small arc from joint interpolation. A reversed axis, excessive
-        # cross-track error or stalled tool must stop before sending the next pose.
-        if (not -tolerance <= along <= abs(mm) + tolerance
-                or lateral > max(1., .1 * abs(mm))
-                or abs(along - self.progress * abs(mm)) > max(1.5, .2 * abs(mm))):
-            raise Rejected("末端实际位移偏离目标路径")
+        corridor = max(1., .1 * abs(mm))
+        # Always check the latest actual point, even when pairing selects a
+        # slightly older measurement. Never use FK as a substitute for feedback.
+        if along < -tolerance:
+            raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm")
+        if along > abs(mm) + tolerance:
+            raise Rejected(f"末端越程 · {label} · 沿向 {along:.2f} mm > {abs(mm)+tolerance:.2f} mm")
+        if lateral > corridor:
+            raise Rejected(f"末端侧偏 · {label} · 侧偏 {lateral:.2f} mm > {corridor:.2f} mm，沿向 {along:.2f} mm")
+        pair = matched_tip(sample, self.side, self.ik, at_rest=not self.commanded)
+        stamp = pair["stamp"]
+        if self.last_pair is not None and (stamp < self.last_pair or now-self.last_fresh >= .1):
+            raise Rejected(f"末端配对反馈时间异常 · {label}")
+        if stamp != self.last_pair:
+            self.last_pair, self.last_fresh = stamp, now
+        # An arm is redundant. Projecting measured joint angles onto a joint
+        # vector does not measure how far the tool has moved. Compare metric
+        # feedback with the previous command on the same Cartesian axis.
+        reference = self.command_fraction * abs(mm)
+        limit = max(1.5, .2 * abs(mm))
+        if abs(along - reference) > limit:
+            raise Rejected(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
+                           f"允许差 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
+        self.progress = min(.99, max(0., along / abs(mm)))
         return 1000 * math.dist(point, self.ee_goal), tolerance
 
-    def publish(self, bridge, sample, now):
+    def publish(self, bridge, sample, now, clock, deadline):
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
         if (not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.40
@@ -208,13 +262,26 @@ class Jog:
         pose = [a + d * scale for a, d in zip(self.start, self.offset)]
         if dt < 0 or separation(pose, self.last) > dt * JOG_SPEED + 1e-12:
             raise Rejected("单帧关节变化超过速度限制")
-        fraction = sum((q - a) * d for q, a, d in zip(pos, self.start, self.offset))
-        self.progress = min(.99, max(0., fraction / sum(d*d for d in self.offset)))
+        if self.ee_goal is None:
+            j = self.fields["joint"] - 1
+            self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
         close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
         if self.ee_goal is not None:
-            error, tolerance = self.check_path(ee_position(sample, self.side))
-            close = close and error <= tolerance
+            error, tolerance = self.check_path(ee_position(sample, self.side), sample, now)
+            self.command_fraction = scale
+            # Never send an extra point if the numerical check stalled after
+            # the guard validated this tick, even if the earlier sample was good.
+            end = clock()
+            ages = sample["data"]["ros"]["feedback_age_s"]
+            oldest = max(sample["aligned"][self.side]["age"], ages["torso"],
+                         ages["ee_" + self.side], ages["arm_" + self.side])
+            if end >= deadline or end - now > PERIOD or oldest + end - now >= .10:
+                raise Rejected("末端复核超时，已放弃本帧目标")
+            pair = sample["aligned"][self.side]
+            close = (close and error <= tolerance
+                     and 1000 * math.dist(pair["point"], self.ee_goal) <= tolerance
+                     and separation(pair["pos"], self.target) < math.radians(.3))
         if now - self.started > self.duration + 0.6:
             if self.ee_goal is not None:
                 raise Rejected(f"末端未在限定时间内停稳，位置误差 {error:.2f} mm")
@@ -227,7 +294,7 @@ class Jog:
             # observation thereafter requires fresh frames on every relevant stream.
             frames = (sample["frames"]["arm_" + self.side],)
             if self.ee_goal is not None:
-                frames += (sample["frames"]["ee_" + self.side],)
+                frames += (sample["frames"]["ee_" + self.side], self.last_pair)
             if not close or self.settle_frames is None:
                 self.settled = 0
                 self.settle_frames = frames
@@ -332,6 +399,8 @@ class Guard:
         age = ages.get("torso")
         if not number(age) or not 0 <= age < 0.10 or ages["arm_" + side] >= 0.10:
             raise Rejected("关节反馈延迟过高")
+        if not sample.get("frames", {}).get("arm_" + side):
+            raise Rejected("缺少有效的关节源时间戳")
 
     def step_fields(self):
         return dict(dir=self.step.dir, mm=self.step.mm, traveled_mm=self.step.traveled_mm)
@@ -373,12 +442,14 @@ class Guard:
     def check_ee_start(self, sample, side, start, torso, ee_start, requested, expires):
         # Take a new snapshot after IK, and use the same test on the exact
         # snapshot passed to the control loop before retaining an idle lease.
-        end = self.clock()
-        self.verify(sample, end)
+        self.verify(sample, self.clock())
         reason = readiness(sample, False)
         if reason:
             raise Rejected(reason)
         self.check_arm(sample, side)
+        matched_tip(sample, side, self.ik, at_rest=True)
+        end = self.clock()
+        self.verify(sample, end)
         if end - requested > PERIOD or end >= expires:
             raise Rejected(f"末端请求超时（求解与复核 {(end-requested)*1000:.2f} ms）")
         fb = sample["data"]["feedback"]
@@ -422,6 +493,7 @@ class Guard:
             if self.ik.reason:
                 raise Rejected(self.ik.reason)
             ee_start = ee_position(sample, side)
+            matched_tip(sample, side, self.ik, at_rest=True)
             refused = None
             try:
                 target = self.ik.solve(side, start.copy(), axis, mm, torso.copy())
@@ -436,7 +508,7 @@ class Guard:
                 return refused, basis
             fields = dict(arm=side, axis=axis, mm=mm)
             now = end
-        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start)
+        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik)
 
     def command(self, cmd, sample, now):
         if not isinstance(cmd, dict):
@@ -551,7 +623,7 @@ class Guard:
         if self.step and self.step.done:
             self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
             self.step = None
-        if self.jog and self.jog.publish(self.bridge, sample, now):
+        if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline):
             self.complete(self.jog.key, self.jog.fields,
                           "关节步进完成" if self.jog.key == "arm_jog" else "末端位移完成")
             self.jog = None
