@@ -160,17 +160,34 @@ class Jog:
         self.started = self.last_tick = now
         self.elapsed = self.progress = 0.0
         self.settled = 0
+        self.settle_frames = None
         self.commanded = False
         self.fields = fields
         self.key = "ee_step" if ee_start is not None else "arm_jog"
         self.ee_goal = None
         if ee_start is not None:
+            self.ee_start = ee_start
+            self.axis = "xyz".index(fields["axis"])
             self.ee_goal = ee_start.copy()
-            self.ee_goal["xyz".index(fields["axis"])] += fields["mm"] / 1000
+            self.ee_goal[self.axis] += fields["mm"] / 1000
         # Max absolute derivatives of 35u^4 - 84u^5 + 70u^6 - 20u^7.
         # One duration for all axes. Speed, acceleration and jerk vanish at both ends.
         self.duration = max(0.7, 2.1875 * peak / JOG_SPEED, math.sqrt(7.514 * peak / JOG_ACCEL),
                             (52.5 * peak / JOG_JERK) ** (1 / 3))
+
+    def check_path(self, point):
+        mm = self.fields["mm"]
+        delta = [(x - x0) * 1000 for x, x0 in zip(point, self.ee_start)]
+        along = delta[self.axis] * (1 if mm > 0 else -1)
+        lateral = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
+        tolerance = max(.5, min(1.5, .15 * abs(mm)))
+        # Permit a small arc from joint interpolation. A reversed axis, excessive
+        # cross-track error or stalled tool must stop before sending the next pose.
+        if (not -tolerance <= along <= abs(mm) + tolerance
+                or lateral > max(1., .1 * abs(mm))
+                or abs(along - self.progress * abs(mm)) > max(1.5, .2 * abs(mm))):
+            raise Rejected("末端实际位移偏离目标路径")
+        return 1000 * math.dist(point, self.ee_goal), tolerance
 
     def publish(self, bridge, sample, now):
         fb = sample["data"]["feedback"]["arm_" + self.side]
@@ -195,8 +212,8 @@ class Jog:
         close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
         if self.ee_goal is not None:
-            error = 1000 * math.dist(ee_position(sample, self.side), self.ee_goal)
-            close = close and error <= max(.5, min(1.5, .15 * abs(self.fields["mm"])))
+            error, tolerance = self.check_path(ee_position(sample, self.side))
+            close = close and error <= tolerance
         if now - self.started > self.duration + 0.6:
             if self.ee_goal is not None:
                 raise Rejected(f"末端未在限定时间内停稳，位置误差 {error:.2f} mm")
@@ -204,7 +221,18 @@ class Jog:
         self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
         self.last = pose
-        self.settled = self.settled + 1 if close else 0
+        if u == 1:
+            # The first goal publication supplies the baseline. Each standstill
+            # observation thereafter requires fresh frames on every relevant stream.
+            frames = (sample["frames"]["arm_" + self.side],)
+            if self.ee_goal is not None:
+                frames += (sample["frames"]["ee_" + self.side],)
+            if not close or self.settle_frames is None:
+                self.settled = 0
+                self.settle_frames = frames
+            elif all(new > old for new, old in zip(frames, self.settle_frames)):
+                self.settled += 1
+                self.settle_frames = frames
         return self.settled >= 3
 
     def hold(self, bridge):

@@ -16,10 +16,11 @@ class DistanceStep:
                 or not 0 <= age < .1):
             raise ValueError("底盘速度反馈缺失或过期")
         # ROS samples carry a device stamp. Synthetic inputs may only have an age.
-        stamp = body.get("stamp_s", now - age)
+        received = now - age
+        stamp = body.get("stamp_s", received)
         if type(stamp) not in (int, float) or not math.isfinite(stamp):
             raise ValueError("速度反馈时间无效")
-        return stamp, values
+        return stamp, values, received
 
     def __init__(self, direction, mm, speed, sample, now):
         if (not isinstance(direction, str) or direction not in self._axes
@@ -28,7 +29,8 @@ class DistanceStep:
             raise ValueError("底盘步进参数无效")
         self.dir, self.mm, self.speed = direction, mm, speed
         self.axis, self.sign = self._axes[direction]
-        self.stamp, self.v = self._read(sample, now)
+        self.stamp, self.v, self.start_receipt = self._read(sample, now)
+        self.start_stamp = self.stamp
         if max(map(abs, self.v)) >= .01:
             raise ValueError("请等待底盘停稳")
         self.last_tick = self.last_frame = self.last_advance = now
@@ -46,10 +48,13 @@ class DistanceStep:
             return self._zero
         elapsed = now - self.last_tick
         self.last_tick = now
-        stamp, velocity = self._read(sample, now)
+        stamp, velocity, received = self._read(sample, now)
         dt = stamp - self.stamp
+        # Small per-frame clock errors can otherwise accumulate into unbounded
+        # overtravel. Compare elapsed times, not the clocks' different epochs.
+        drift = (stamp - self.start_stamp) - (received - self.start_receipt)
         if (not 0 <= elapsed <= .1 or not 0 <= dt <= .1 or now - self.last_frame > .1
-                or now >= self.deadline):
+                or abs(drift) > .03 or now >= self.deadline):
             raise ValueError("底盘步进超时或反馈时钟异常")
         if dt > 0:
             # Trapezoidal integration in the start frame, using actual sample times.

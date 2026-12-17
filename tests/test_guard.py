@@ -24,11 +24,18 @@ class FakeROS:
         }
         self.ros = {"online": True, "control_ready": True,
                     "feedback_age_s": dict.fromkeys([*self.fb, "torso"], 0.02)}
+        self.frames = dict.fromkeys(["arm_left", "arm_right", "ee_left", "ee_right"], 1)
+        self.frozen = set()
         self.sample = dict(mode=5, hdas=0, torso=[0.0] * 4, epoch=0, reason="",
-                           data={"ros": self.ros, "feedback": self.fb})
+                           frames=self.frames, data={"ros": self.ros, "feedback": self.fb})
 
     def advance(self, seconds):
         self.now += seconds
+        for key in self.frames:
+            if key in self.frozen:
+                self.ros["feedback_age_s"][key] += seconds
+            else:
+                self.frames[key] += 1
 
     def snapshot(self):
         return self.sample
@@ -415,6 +422,53 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.enabled)
         self.assertLessEqual(self.guard.jog.last[6] - previous, 0.15 * 0.02)
 
+    def test_one_terminal_frame_cannot_confirm_standstill(self):
+        for stream in ("arm_left", "ee_left"):
+            with self.subTest(stream=stream):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                if stream == "arm_left":
+                    self.command("jog", arm="left", joint=1, delta=1)
+                else:
+                    self.command("ee", arm="left", axis="x", mm=10)
+                job = self.guard.jog
+                for _ in range(90):
+                    self.b.fb["arm_left"]["pos"] = job.last.copy()
+                    if stream == "ee_left":
+                        self.b.fb[stream]["pos"][0] = .01 * job.last[5] / job.target[5]
+                    self.pulse()
+                    if job.settled == 1:
+                        break
+                self.assertEqual(job.settled, 1)
+                self.b.frozen.add(stream)
+                self.pulse()
+                self.pulse()
+                self.assertIs(self.guard.jog, job)
+                self.assertEqual(job.settled, 1)
+                self.pulse()
+                self.pulse()
+                self.assertFalse(self.guard.enabled)
+
+    def test_ee_reverse_overshoot_and_sideways_drift_stop_before_target(self):
+        for observed in ([.003, 0., 0.], [-.013, 0., 0.], [0., .002, .002]):
+            with self.subTest(observed=observed):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.command("ee", arm="left", axis="x", mm=-10)
+                self.pulse()
+                self.b.fb["ee_left"]["pos"] = observed
+                self.pulse()
+                self.assertFalse(self.guard.enabled)
+                self.assertIn("末端", self.out[-1]["message"])
+                self.assertEqual(sum(m[0] == "arm" and m[3] == guard.JOG_SPEED for m in self.b.sent), 1)
+
+    def test_feedback_frame_numbers_are_not_in_status(self):
+        self.assertNotIn("frames", json.dumps(self.out[-1]))
+
     def test_jog_and_grip_status_update_without_poll_wait(self):
         self.arm()
         self.command("jog", arm="right", joint=7, delta=1)
@@ -497,6 +551,7 @@ class GuardTests(unittest.TestCase):
     def test_ee_feedback_must_match_joint_motion(self):
         self.arm()
         self.command("ee", arm="left", axis="x", mm=10)
+        job = self.guard.jog
         for _ in range(100):
             self.pulse()
             if self.guard.jog is None:
@@ -504,6 +559,7 @@ class GuardTests(unittest.TestCase):
             self.b.fb["arm_left"]["pos"] = self.guard.jog.last
         self.assert_released()
         self.assertIn("末端", self.out[-1]["message"])
+        self.assertLess(job.elapsed, job.duration)
 
     def test_ee_rejects_unconfirmed_frame(self):
         self.arm()
@@ -567,6 +623,19 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
         self.assert_released()
         self.assertIsNone(self.guard.step)
+
+    def test_step_clock_drift_disarms_and_brakes(self):
+        self.b.fb["chassis"]["stamp_s"] = 600.
+        self.arm()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            self.command("step", dir="forward", mm=300, speed=.1)
+            for i in range(1, 16):
+                self.b.fb["chassis"]["stamp_s"] += .016
+                self.pulse()
+                if not self.guard.enabled:
+                    break
+        self.assert_released()
+        self.assertIn("时钟", self.out[-1]["message"])
 
     def test_step_rejects_bad_input(self):
         for direction, mm, speed in [

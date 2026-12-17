@@ -81,6 +81,7 @@ class Bridge:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._samples = {}
+        self._frames = {}
         self._epoch = 0
         self._blocked_until = 0.0
         self._failure = ""
@@ -163,6 +164,8 @@ class Bridge:
                         or (key == "faults" and value["active"] != old["active"])):
                     self._epoch += 1
             self._samples[key] = (now, value)
+            if key.startswith(("arm_", "ee_")):
+                self._frames[key] = self._frames.get(key, 0) + 1
 
     def _observe(self, key, message):
         # Humble's Python callback omits publisher_gid. Consume each local echo
@@ -203,6 +206,7 @@ class Bridge:
         with self._lock:
             now = time.monotonic()
             samples = self._samples.copy()
+            frames = self._frames.copy()
             epoch = self._epoch
             reason = self._failure or ("检测到其他控制源正在发指令" if now < self._blocked_until else "")
         ages = {key: now - stamp for key, (stamp, _) in samples.items()}
@@ -226,7 +230,8 @@ class Bridge:
                "feedback_age_s": ages}
         data = {"feedback": feedback, "ros": ros, "ok": ros["online"], "t": time.time(),
                 "limits": {"max_vx": 0.1, "max_vy": 0.1, "max_wz": 0.3}, "acc_limits": {}}
-        return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch,
+        # Internal frame counters stay outside the status payload sent over SSH.
+        return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "frames": frames,
                 "reason": reason, "data": data}
 
     def open(self):

@@ -62,6 +62,25 @@ class DistanceTests(unittest.TestCase):
                 step.update(sample(vx=.03,stamp=10.),1+i*.02)
         self.assertEqual(step.traveled_mm,0.)
 
+    def test_device_clock_rate_must_track_elapsed_receipt_time(self):
+        for rate in (.8, 1.2):
+            with self.subTest(rate=rate):
+                step = DistanceStep('forward', 300, .1, sample(stamp=600.), 1.)
+                with self.assertRaisesRegex(ValueError, '时钟'):
+                    for i in range(1, 16):
+                        step.update(sample(vx=.03, stamp=600. + rate*i*.02), 1. + i*.02)
+                self.assertFalse(step.done)
+
+    def test_timestamp_jitter_and_repeated_snapshots_use_sample_receipt_time(self):
+        step = DistanceStep('forward', 300, .1, sample(stamp=600.), 1.)
+        for i in range(1, 26):
+            # The control loop sometimes reads a 60 ms old sample twice.
+            received = i*.08
+            frame = 600. + received + (.003 if i % 2 else 0.)
+            step.update(sample(vx=.03, stamp=frame), 1. + received)
+            step.update(sample(vx=.03, stamp=frame, age=.06), 1. + received + .06)
+        self.assertAlmostEqual(step.traveled_mm, 59., delta=.3)
+
     def test_faults_stop_instead_of_reversing(self):
         for velocity in [(-.04,0,0),(0,.05,0),(0,0,.14),(.4,0,0),(float('nan'),0,0)]:
             s=DistanceStep('forward',50,.06,sample(),1.)
