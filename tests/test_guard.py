@@ -622,6 +622,16 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(("brake", True), self.b.sent)
         self.assertFalse(any(e.get("level") == "error" for e in self.out))
 
+    def test_near_boundary_measurement_is_not_disguised_by_display_rounding(self):
+        self.start_x_step()
+        self.b.fb["ee_left"]["pos"] = [.00016, .0010001, 0.]
+        self.pulse()
+        self.assertNotIn("1.00 mm > 1.00 mm", self.lateral_warnings()[0]["message"])
+        self.b.fb["ee_left"]["pos"] = [.00016, .0015001, 0.]
+        self.pulse()
+        self.assert_released()
+        self.assertNotIn("1.50 mm > 1.50 mm", self.out[-1]["message"])
+
     def test_severe_cross_track_error_still_stops_after_warning(self):
         self.start_x_step()
         self.b.fb["ee_left"]["pos"] = [.00016, .00122, 0.]

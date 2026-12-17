@@ -77,6 +77,8 @@ async function main(){
     const click = name => page.getByRole('button',{name,exact:true}).click()
     const waitRequest = n => page.waitForFunction(n=>window.fixture.requests.length===n,n)
     async function silhouette() {
+      // A label update can precede the WebGL compositor by a frame under Xvfb.
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
       // Crop status labels, controls and the fading toast out of the comparison.
       const {x,y,width,height}=await page.locator('.canvas canvas').boundingBox()
       const image=await page.screenshot({clip:{x:x+65,y:y+70,width:width-130,height:height-150}})
@@ -91,6 +93,7 @@ async function main(){
     await badge('外观示意')
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),0)
     const idle = await silhouette()
+    assert.ok(idle>100,'the initial model should be painted')
     await page.evaluate(()=>window.fixture.start())
     await waitRequest(1)
     assert.ok(await page.locator('.enable-zone button').isDisabled())
@@ -150,7 +153,9 @@ async function main(){
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),3)
     await page.evaluate(()=>window.fixture.end())
     await badge('外观示意')
-    assert.ok(Math.abs(idle-await silhouette())<idle*.02,'disconnect must restore the offline model')
+    let restored=await silhouette()
+    for(let i=0;i<5&&Math.abs(idle-restored)>=idle*.02;i++)restored=await silhouette()
+    assert.ok(Math.abs(idle-restored)<idle*.02,`disconnect must restore the offline model (${idle} vs ${restored})`)
     assert.deepEqual(await page.evaluate(()=>window.fixture.commands),[])
     // The fake preload intercepts every command. This window cannot access SSH.
     const arm=async()=>{
@@ -183,7 +188,7 @@ async function main(){
       const f=window.fixture
       f.status.data.ee_step={active:true,status:'running',axis:'z',mm:5,arm:'left',progress:.032}
       f.send()
-      f.notice('warn','末端侧偏提醒 · 左臂 Z+5 mm · 侧偏 1.22 mm > 1.00 mm，沿向 0.16 mm，仅提醒')
+      f.notice('warn','末端侧偏提醒 · 左臂 Z+5 mm · 侧偏约 1.22 mm（超过提醒线 1.00 mm），沿向 0.16 mm，仅提醒')
     })
     const onWarning=await calls('pulse')
     await page.waitForTimeout(800)

@@ -230,7 +230,7 @@ class Jog:
         if along > abs(mm) + tolerance:
             raise Rejected(f"末端越程 · {label} · 沿向 {along:.2f} mm > {abs(mm)+tolerance:.2f} mm")
         if lateral > lateral_stop:
-            raise Rejected(f"末端侧偏停控 · {label} · 侧偏 {lateral:.2f} mm > {lateral_stop:.2f} mm，沿向 {along:.2f} mm")
+            raise Rejected(f"末端侧偏停控 · {label} · 侧偏约 {lateral:.2f} mm（超过停控线 {lateral_stop:.2f} mm），沿向 {along:.2f} mm")
         pair = matched_tip(sample, self.side, self.ik, at_rest=not self.commanded)
         stamp = pair["stamp"]
         if self.last_pair is not None and (stamp < self.last_pair or now-self.last_fresh >= .1):
@@ -249,7 +249,7 @@ class Jog:
         self.progress = min(.99, max(0., along / abs(mm)))
         notice = None
         if lateral > lateral_warning and not self.lateral_warned:
-            notice = (f"末端侧偏提醒 · {label} · 侧偏 {lateral:.2f} mm > {lateral_warning:.2f} mm，"
+            notice = (f"末端侧偏提醒 · {label} · 侧偏约 {lateral:.2f} mm（超过提醒线 {lateral_warning:.2f} mm），"
                       f"沿向 {along:.2f} mm，仅提醒")
         return 1000 * math.dist(point, self.ee_goal), tolerance, notice
 
