@@ -1,10 +1,11 @@
 """Exercise the real observer logic without creating ROS nodes or publishers."""
 from collections import deque
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from bridge.ros import Bridge
+from bridge.ros import Bridge, _ros_arm, _ros_pose, _ros_numbers
 from bridge import guard
 
 
@@ -18,6 +19,7 @@ class InterlockTests(unittest.TestCase):
         b._blocked_until = 0
         b._lock = threading.Lock()
         b._samples, b._frames = {}, {}
+        b._history, b._source_ns = {}, {}
         b._echoes = {"target_joint_state_arm_left": deque()}
 
     def test_unmatched_command_names_topic_without_claiming_a_source(self):
@@ -56,3 +58,131 @@ class InterlockTests(unittest.TestCase):
             bridge.side_effect = start_observer
             guard.main()
             change.assert_called_once_with(.0005)
+
+    # Match hardware-scale seconds so tests catch float rounding at the 10 ms bound.
+    origin = 1_800_000_000_000_000_000
+
+    def receive(self, key, offset_ns=0, value=0., frame="base_link", stamp="auto"):
+        if stamp == "auto":
+            sec, nsec = divmod(self.origin + offset_ns, 1_000_000_000)
+            stamp = SimpleNamespace(sec=sec, nanosec=nsec)
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=stamp, frame_id=frame))
+        if key.startswith("ee_"):
+            msg.pose = SimpleNamespace(position=SimpleNamespace(x=value, y=0., z=0.))
+            decode = _ros_pose
+        else:
+            msg.position = [value] * (4 if key == "torso" else 7)
+            msg.velocity = [0.] * 7
+            decode = _ros_arm if key != "torso" else lambda m: _ros_numbers(m.position, 4)
+        self.observer._receive(key, decode, msg)
+
+    def triple(self, offset_ns=0):
+        for key in ("arm_left", "torso", "ee_left"):
+            self.receive(key, offset_ns)
+
+    def aligned(self, side="left"):
+        return self.observer.snapshot()["aligned"][side]
+
+    def test_nearest_joint_frames_and_raw_telemetry_remain_distinct(self):
+        with patch("bridge.ros.time.monotonic", return_value=100.) as clock:
+            self.receive("arm_left", -1_000_000, .1)
+            self.receive("torso", 2_000_000, .2)
+            self.receive("ee_left", 0, .3)
+            clock.return_value += .007
+            self.receive("arm_left", 8_000_000, .4)
+            self.receive("torso", 7_000_000, .5)
+            sample = self.observer.snapshot()
+        pair = sample["aligned"]["left"]
+        self.assertIsNone(sample["aligned"]["right"])
+        self.assertEqual(pair["stamp"], self.origin / 1e9)
+        self.assertEqual(pair["pos"], [.1] * 7)
+        self.assertEqual(pair["torso"], [.2] * 4)
+        self.assertEqual(pair["point"], [.3, 0., 0.])
+        self.assertEqual(pair["skew_ms"], 3)
+        self.assertLessEqual(.007 - 1e-9, pair["age"])
+        self.assertEqual(sample["torso"], [.5] * 4)
+        self.assertEqual(sample["data"]["feedback"]["arm_left"]["pos"], [.4] * 7)
+        self.assertNotIn("aligned", sample["data"])
+        self.assertEqual(set(sample["data"]["feedback"]["ee_left"]), {"frame", "pos"})
+
+    def test_latest_point_waits_for_a_complete_group_without_overwriting_raw_point(self):
+        self.triple()
+        first = self.aligned()
+        self.receive("ee_left", 15_000_000, .005)
+        self.assertEqual(self.aligned()["stamp"], first["stamp"])
+        self.assertEqual(self.observer.snapshot()["data"]["feedback"]["ee_left"]["pos"][0], .005)
+        self.receive("arm_left", 14_000_000)
+        self.receive("torso", 16_000_000)
+        pair = self.aligned()
+        self.assertGreater(pair["stamp"], first["stamp"])
+        self.assertEqual(pair["skew_ms"], 2.)
+        self.assertEqual(pair["point"][0], .005)
+
+    def test_spread_is_bounded_across_all_three_stamps(self):
+        self.receive("arm_left", -5_000_000)
+        self.receive("ee_left")
+        self.receive("torso", 5_000_000)
+        self.assertEqual(self.aligned()["skew_ms"], 10.)
+        self.receive("arm_right", -5_000_001)
+        self.receive("ee_right")
+        self.assertIsNone(self.aligned("right"))
+        # The closest pair independently would be 10 ms + 1 ns apart.
+        # A slightly later arm sample permits a tighter three-way match.
+        self.receive("arm_right", 6_000_000, .3)
+        self.assertEqual(self.aligned("right")["pos"], [.3] * 7)
+
+    def test_stale_or_dropped_frames_cannot_revive_an_old_group(self):
+        with patch("bridge.ros.time.monotonic", return_value=100.) as clock:
+            self.triple()
+            self.assertIsNotNone(self.aligned())
+            clock.return_value += .101
+            self.assertIsNone(self.aligned())
+            self.receive("ee_left", 105_000_000)
+            self.assertIsNone(self.aligned())
+            self.receive("arm_left", 106_000_000)
+            self.receive("torso", 106_000_000)
+            self.assertIsNotNone(self.aligned())
+            # Delayed packets may arrive in one burst, but are stale in source time.
+            self.receive("ee_left", 210_000_000)
+            self.assertIsNone(self.aligned())
+
+    def test_invalid_stamp_cannot_refresh_arm_measurement_for_jog(self):
+        self.triple()
+        self.receive("arm_left", stamp=None)
+        self.assertNotIn("arm_left", self.observer.snapshot()["data"]["feedback"])
+        self.receive("arm_left", 5_000_000)
+        self.assertIn("arm_left", self.observer.snapshot()["data"]["feedback"])
+        self.receive("arm_left", 5_000_000)
+        self.assertNotIn("arm_left", self.observer.snapshot()["data"]["feedback"])
+
+    def test_missing_or_malformed_time_never_uses_receive_time(self):
+        for i, stamp in enumerate((None, SimpleNamespace(), SimpleNamespace(sec=0, nanosec=0),
+                                   SimpleNamespace(sec=-1, nanosec=0),
+                                   SimpleNamespace(sec=100, nanosec=1_000_000_000),
+                                   SimpleNamespace(sec=1., nanosec=0))):
+            self.triple(i * 5_000_000)
+            prior = self.observer.snapshot()["frames"]["ee_left"]
+            self.receive("ee_left", stamp=stamp)
+            self.assertIsNone(self.aligned())
+            self.assertEqual(self.observer.snapshot()["frames"]["ee_left"], prior)
+
+    def test_duplicate_or_regressed_source_never_counts_as_a_new_frame(self):
+        for i, key in enumerate(("arm_left", "ee_left", "torso")):
+            stamp = (i + 1) * 5_000_000
+            self.triple(stamp)
+            self.assertIsNotNone(self.aligned())
+            frames = self.observer.snapshot()["frames"]
+            for offset in (stamp, stamp - 2_000_000, stamp - 1_000_000, stamp):
+                self.receive(key, offset)
+                self.assertIsNone(self.aligned())
+                self.assertEqual(self.observer.snapshot()["frames"], frames)
+
+    def test_bad_geometry_and_frame_id_invalidate_preceding_group(self):
+        self.triple()
+        self.receive("ee_left", 5_000_000, frame="other")
+        self.assertIsNone(self.aligned())
+        self.receive("ee_left", 7_000_000)
+        self.assertIsNotNone(self.aligned())
+        self.receive("arm_left", 8_000_000, float("nan"))
+        self.assertIsNone(self.aligned())
+        self.assertIn("arm_left", self.observer.snapshot()["epoch_reason"])

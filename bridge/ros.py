@@ -4,6 +4,7 @@ import math
 import os
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 
 
@@ -45,6 +46,54 @@ def _ros_pose(message):
     return {"pos": _ros_numbers([p.x, p.y, p.z], 3), "frame": message.header.frame_id}
 
 
+def _ros_source_ns(message):
+    stamp = getattr(getattr(message, "header", None), "stamp", None)
+    sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+    if (type(sec) is not int or type(nsec) is not int
+            or not 0 <= sec < 2**31 or not 0 <= nsec < 1_000_000_000):
+        return None
+    return sec * 1_000_000_000 + nsec or None
+
+
+def _ros_neighbors(history, stamp):
+    # An optimum can only contain the immediately preceding or following
+    # sample. Check both because independently nearest samples may be >10 ms apart.
+    index = bisect_left(history, (stamp,))
+    return history[max(0, index - 1):index + 1]
+
+
+def _ros_align(history, side, now):
+    arm = history.get("arm_" + side)
+    torso = history.get("torso")
+    points = history.get("ee_" + side)
+    if not arm or not torso or not points:
+        return None
+    newest = max(arm[-1][0], torso[-1][0], points[-1][0])
+    for stamp, received, point in reversed(points):
+        if newest - stamp >= 100_000_000 or now - received >= .1:
+            break
+        best = result = None
+        for a, arm_time, pos in _ros_neighbors(arm, stamp):
+            for t, torso_time, joints in _ros_neighbors(torso, stamp):
+                oldest = min(stamp, a, t)
+                span = max(stamp, a, t) - oldest
+                # Source and monotonic clocks need not share an epoch. Bound
+                # both the source backlog and the oldest local receipt.
+                age = max(now - min(received, arm_time, torso_time), (newest - oldest) / 1e9)
+                score = abs(stamp - a) + abs(stamp - t), span
+                if span > 10_000_000 or age >= .1 or (best is not None and score >= best):
+                    continue
+                best = score
+                result = dict(pos=list(pos), torso=list(joints), point=list(point),
+                              stamp=stamp / 1e9, skew_ms=span / 1e6, age=age)
+        if result is not None:
+            return result
+        # Only fall back when a newer EE point arrived ahead of joint feedback.
+        if stamp <= min(arm[-1][0], torso[-1][0]):
+            break
+    return None
+
+
 def _ros_chassis(message):
     v = message.twist
     velocity = dict(zip(("vx", "vy", "wz"), _ros_numbers([v.linear.x, v.linear.y, v.angular.z], 3)))
@@ -82,6 +131,8 @@ class Bridge:
         self._stop = threading.Event()
         self._samples = {}
         self._frames = {}
+        self._history = {}
+        self._source_ns = {}
         self._epoch = 0
         self._epoch_reason = ""
         self._blocked_reason = ""
@@ -157,6 +208,7 @@ class Bridge:
             previous = self._samples.get(key)
             if value is None:
                 self._samples.pop(key, None)
+                self._history.pop(key, None)
                 self._epoch_reason = f"反馈数据无效 · {key}"
                 self._epoch += 1
                 return
@@ -171,8 +223,24 @@ class Bridge:
                                           "faults": "底盘故障状态改变"}[key]
                     self._epoch += 1
             self._samples[key] = (now, value)
-            if key.startswith(("arm_", "ee_")):
-                self._frames[key] = self._frames.get(key, 0) + 1
+            if key == "torso" or key.startswith(("arm_", "ee_")):
+                stamp = _ros_source_ns(message)
+                # Keep the high-water mark on a clock reset. Replayed messages
+                # cannot renew an alignment or count as new settling frames.
+                if stamp is None or stamp <= self._source_ns.get(key, 0):
+                    self._samples.pop(key, None)
+                    self._history.pop(key, None)
+                    return
+                self._source_ns[key] = stamp
+                if key.startswith("ee_") and value.get("frame") != "base_link":
+                    self._history.pop(key, None)
+                    return
+                if key not in self._history:
+                    self._history[key] = deque(maxlen=24)  # ~120 ms at 200 Hz
+                pos = value if key == "torso" else value["pos"]
+                self._history[key].append((stamp, now, tuple(pos)))
+                if key != "torso":
+                    self._frames[key] = self._frames.get(key, 0) + 1
 
     def _observe(self, key, message):
         # Humble's Python callback omits publisher_gid. Consume each local echo
@@ -216,6 +284,7 @@ class Bridge:
             now = time.monotonic()
             samples = self._samples.copy()
             frames = self._frames.copy()
+            history = {key: tuple(items) for key, items in self._history.items()}
             epoch, epoch_reason = self._epoch, self._epoch_reason
             reason = self._failure or (self._blocked_reason if now < self._blocked_until else "")
         ages = {key: now - stamp for key, (stamp, _) in samples.items()}
@@ -239,9 +308,11 @@ class Bridge:
                "feedback_age_s": ages}
         data = {"feedback": feedback, "ros": ros, "ok": ros["online"], "t": time.time(),
                 "limits": {"max_vx": 0.1, "max_vy": 0.1, "max_wz": 0.3}, "acc_limits": {}}
-        # Internal frame counters stay outside the status payload sent over SSH.
+        # Pair only this snapshot's records, outside the ROS callback lock.
+        # Neither history nor aligned poses enter the desktop telemetry payload.
+        aligned = {side: _ros_align(history, side, now) for side in ("left", "right")}
         return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "epoch_reason": epoch_reason, "frames": frames,
-                "reason": reason, "data": data}
+                "aligned": aligned, "reason": reason, "data": data}
 
     def open(self):
         from rclpy.qos_event import PublisherEventCallbacks

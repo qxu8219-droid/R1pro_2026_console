@@ -58,8 +58,11 @@ def main():
         fb["arm_"+side] = dict(pos=[0.0]*7,vel=[0.0]*7)
         fb["gripper_"+side] = dict(pos=50.0)
     def tick(*cmd):
-        for k,v in fb.items():
-            b._receive(k, lambda x:x, v)
+        seconds, ns = divmod(time.monotonic_ns(), 10**9)
+        msg = types.SimpleNamespace(header=types.SimpleNamespace(
+            stamp=types.SimpleNamespace(sec=seconds, nanosec=ns)))
+        for k, v in fb.items():
+            b._receive(k, lambda _, value=v: value, msg)
         g.tick(cmd)
         time.sleep(0.005)
     def status():
