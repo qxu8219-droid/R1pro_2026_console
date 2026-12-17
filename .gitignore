@@ -24,6 +24,7 @@ __pycache__/
 *.local.yaml
 /docs/pose-replay.png
 /logs/
+r1-console-[0-9]*.txt
 /recordings/
 /snapshots/
 *.bag
