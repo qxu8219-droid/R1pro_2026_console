@@ -1,8 +1,10 @@
 """Local R1 Pro arm kinematics. No ROS, SDK commands or mesh access."""
 import math
-from pathlib import Path
 import time
 import xml.etree.ElementTree as _ik_xml
+
+if __package__:
+    from .sdk_model import read_sdk_model, SDKModelError
 
 
 _IK_LEVER = .30  # metres per radian, for both Jacobian and residual
@@ -29,12 +31,8 @@ def _ik_vector(text):
 
 
 def _ik_read():
-    source = Path("~/galaxea/sdk/r1pro_urdf/share/r1pro_urdf/urdf/r1pro_2026.urdf").expanduser()
-    with source.open("rb") as stream:
-        raw = stream.read(262145)
-    if len(raw) > 262144 or b"\0" in raw or b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
-        raise ValueError
-    root = _ik_xml.fromstring(raw.decode("utf-8"))
+    _, xml = read_sdk_model()
+    root = _ik_xml.fromstring(xml)
     links = {link.attrib["name"] for link in root.findall("link")}
     if root.tag != "robot" or len(links) != len(root.findall("link")) or len(links) > 128:
         raise ValueError
@@ -123,17 +121,30 @@ class _IKChain:
         self.tip_r = r
         self.identity = np.eye(3)
 
+    def _rotations(self, q):
+        np = self.np
+        angles = np.asarray(q)[:, None, None]
+        return self.bases + np.sin(angles) * self.sin_terms + (1 - np.cos(angles)) * self.cos_terms
+
     def _frames(self, q):
         # Batch the independent 3x3 operations, leaving only the rotation
         # prefix products in joint order. Scratch space belongs to this call.
-        np = self.np
-        angles = np.asarray(q)[:, None, None]
-        local = self.bases + np.sin(angles) * self.sin_terms + (1 - np.cos(angles)) * self.cos_terms
-        frames = np.empty((len(q) + 1, 3, 3))
+        frames = self.np.empty((len(q) + 1, 3, 3))
         frames[0] = self.identity
-        for i, rotation in enumerate(local):
+        for i, rotation in enumerate(self._rotations(q)):
             frames[i + 1] = frames[i] @ rotation
         return frames
+
+    def position(self, q, point=None):
+        # Transform a single point from the tip towards the root. This avoids
+        # building the full frame history and Jacobian on feedback checks.
+        p = self.offsets[-1, :, 0]
+        if point is not None:
+            p = p + self.tip_r @ point
+        local = self._rotations(q)
+        for i in range(len(q) - 1, -1, -1):
+            p = self.offsets[i, :, 0] + local[i] @ p
+        return p
 
     def rotation(self, q):
         return self._frames(q)[-1] @ self.tip_r
@@ -162,6 +173,9 @@ class ArmKinematics:
         self.reason = "机械臂模型缺失或关节链无效"
         try:
             chains, self.limits = _ik_read()
+        except SDKModelError as exc:
+            self.reason = str(exc)
+            return
         except (OSError, RuntimeError, ValueError, KeyError, _ik_xml.ParseError):
             return
         try:
@@ -189,6 +203,23 @@ class ArmKinematics:
                        for v, (lo, hi) in zip(positions, limits))):
             raise ValueError("机械臂或躯干反馈缺失或超出关节限位")
         return self._np.array(positions, dtype=float)
+
+    def tip_position(self, side, q, torso):
+        """Gripper origin in base_link, metres, at the measured arm and torso angles."""
+        if self.reason:
+            raise ValueError(self.reason)
+        if type(side) is not str or side not in ("left", "right"):
+            raise ValueError("机械臂选择无效")
+        arm_q = self._feedback(side, q)
+        torso_q = self._feedback("torso", torso)
+        try:
+            tip = self._chains[side].position(arm_q)
+            position = self._chains["torso"].position(torso_q, tip).tolist()
+        except FloatingPointError as exc:
+            raise ValueError("末端位置计算异常") from exc
+        if not all(map(math.isfinite, position)):
+            raise ValueError("末端位置计算异常")
+        return position
 
     def solve(self, side, current, axis, mm, torso=None):
         if self.reason:

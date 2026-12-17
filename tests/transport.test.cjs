@@ -163,6 +163,14 @@ test('Bounded distance and Cartesian commands only allow explicit axes, steps an
     {...step,speed:.4},{...step,dir:'stop'},{...ee,mm:0},{...ee,mm:-21},{...ee,mm:'3'},
     {...ee,axis:'roll'},{...ee,arm:'both'},{...ee,stamp:null}])assert.equal(validateCommand(c),false)
 })
+test('Model download and guard both inline the same ECU-aware SDK selector',()=>{
+  for(const entry of ['guard','model']){
+    const encoded=commandFor(entry).match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1]
+    const source=Buffer.from(encoded,'base64').toString()
+    assert.ok(source.includes('def read_sdk_model('))
+    assert.ok(source.indexOf('def read_sdk_model(')<source.lastIndexOf('read_sdk_model('))
+  }
+})
 test('Robot-side source includes the motion planners without local imports',()=>{
   const code=commandFor('guard')
   const src=Buffer.from(code.match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1], 'base64').toString()

@@ -30,7 +30,8 @@ function validateCommand(c) {
 // Only these bundled programs are executable. No renderer data enters a shell.
 function commandFor(name) {
   if (!['guard', 'model', 'camera'].includes(name)) throw Error('无效程序')
-  const files = name === 'guard' ? ['ros','kinematics','step','guard'] : [name]
+  const files = name === 'guard' ? ['ros','sdk_model','kinematics','step','guard']
+    : name === 'model' ? ['sdk_model','model'] : ['camera']
   const source = files.map(f => readFileSync(path.join(__dirname, '../bridge', f + '.py'),'utf8')).join('\n')
   const code = Buffer.from(source).toString('base64')
   const ros = name !== 'model' ? [

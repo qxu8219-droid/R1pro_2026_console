@@ -45,7 +45,8 @@ def fixture():
 
 
 def load(xml):
-    with patch("pathlib.Path.open", return_value=io.BytesIO(xml.encode())):
+    hardware = io.BytesIO(b'{"R1-PRO":{"ECU":"E3"}}')
+    with patch("pathlib.Path.open", side_effect=[hardware, io.BytesIO(xml.encode())]):
         return ArmKinematics()
 
 
@@ -78,6 +79,8 @@ class ModelTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             solver.solve("left", START, "x", 1)
         self.assertIs(type(caught.exception), ValueError)
+        with self.assertRaises(ValueError):
+            solver.tip_position("left", START, [0.] * 4)
 
     def test_limits_survive_missing_numpy(self):
         with patch.dict(sys.modules, {"numpy": None}):
@@ -141,6 +144,55 @@ class SolveTests(unittest.TestCase):
                     np.testing.assert_allclose(base_r @ (end_p - p), np.eye(3)[index] * mm / 1000,
                                                atol=2e-5)
                     np.testing.assert_allclose(base_r @ end_r, base_r @ r, atol=5e-5)
+
+    def test_tip_position_includes_rotated_torso_translation_without_jacobian(self):
+        torso = [.12, .27, -.38, .51]
+        origin, rotation = np.zeros(3), np.eye(3)
+        for angle in torso:
+            origin += rotation[:, 2] * .11
+            rotation = rotation @ rotate("z", .3) @ rotate("y", .1) @ rotate("z", angle)
+        chain = type(self.solver._chains["left"])
+        with patch.object(chain, "forward", side_effect=AssertionError("unneeded Jacobian")), \
+                patch.object(np.linalg, "svd", side_effect=AssertionError("unneeded SVD")), \
+                patch("pathlib.Path.open", side_effect=AssertionError("uncached model")):
+            for side in ("left", "right"):
+                for q in (START, [0.] * 7):
+                    tip = self.solver.tip_position(side, q, torso)
+                    self.assertIsInstance(tip, list)
+                    self.assertEqual(len(tip), 3)
+                    self.assertTrue(all(type(x) is float and math.isfinite(x) for x in tip))
+                    expected = origin + rotation @ forward(side, q)[0]
+                    np.testing.assert_allclose(tip, expected, rtol=0, atol=1e-12)
+
+    def test_tip_position_rejects_unknown_arm_or_invalid_feedback(self):
+        for side, q, torso in (
+            ("unknown", START, [0.] * 4), ("left", START[:6], [0.] * 4),
+            ("right", [math.inf] * 7, [0.] * 4), ("left", [3.] * 7, [0.] * 4),
+            ("left", START, None), ("left", START, [math.nan] * 4),
+            ("left", START, [True] * 4), ("left", START, [3.] * 4),
+        ):
+            with self.assertRaises(ValueError) as caught:
+                self.solver.tip_position(side, q, torso)
+            self.assertIs(type(caught.exception), ValueError)
+
+    def test_ecu_specific_torso_origin_affects_both_gripper_positions(self):
+        # Synthetic variants differ only in the origin of the first torso joint.
+        versions = {"r1pro_2026.urdf": fixture(),
+                    "r1pro.urdf": fixture().replace('xyz="0 0 .11"', 'xyz=".04 0 .14"', 1)}
+
+        def open_model(path, mode):
+            self.assertEqual(mode, "rb")
+            if path.name == "hardware.json":
+                return io.BytesIO(b'{"R1-PRO":{"ECU":"E4"}}')
+            return io.BytesIO(versions[path.name].encode())
+
+        with patch("pathlib.Path.open", autospec=True, side_effect=open_model):
+            alternate = ArmKinematics()
+        torso = [.1, .4, .2, -.3]
+        for side in ("left", "right"):
+            initial = self.solver.tip_position(side, START, torso)
+            corrected = alternate.tip_position(side, START, torso)
+            np.testing.assert_allclose(np.subtract(corrected, initial), [.04, 0., .03], atol=1e-12)
 
     def test_invalid_request(self):
         for side, q, axis, mm in (
