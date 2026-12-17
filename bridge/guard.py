@@ -191,18 +191,17 @@ class Jog:
         self.commanded = False
         self.fields = fields
         self.key = "ee_step" if ee_start is not None else "arm_jog"
-        self.ee_goal = None
+        self.axis_goal = None
         if ee_start is not None:
             self.ee_start = ee_start
             self.axis = "xyz".index(fields["axis"])
-            self.ee_goal = ee_start.copy()
-            self.ee_goal[self.axis] += fields["mm"] / 1000
+            self.axis_goal = ee_start[self.axis] + fields["mm"] / 1000
         # Max absolute derivatives of 35u^4 - 84u^5 + 70u^6 - 20u^7.
         # One duration for all axes. Speed, acceleration and jerk vanish at both ends.
         self.duration = max(0.7, 2.1875 * peak / JOG_SPEED, math.sqrt(7.514 * peak / JOG_ACCEL),
                             (52.5 * peak / JOG_JERK) ** (1 / 3))
 
-        if self.ee_goal is not None:
+        if self.axis_goal is not None:
             self.ik = ik
             self.last_pair = None
             self.last_fresh = now
@@ -219,18 +218,14 @@ class Jog:
         along = delta[self.axis] * (1 if mm > 0 else -1)
         lateral = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
         tolerance = max(.5, min(1.5, .15 * abs(mm)))
-        # Keep the original warning line. The extra half millimetre applies
-        # only in transit; final 3D arrival tolerances stay unchanged.
+        # Cross-track distance is telemetry only, including during settling.
         lateral_warning = max(1., .1 * abs(mm))
-        lateral_stop = lateral_warning + .5
         # Always check the latest actual point, even when pairing selects a
         # slightly older measurement. Never use FK as a substitute for feedback.
         if along < -tolerance:
             raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm")
         if along > abs(mm) + tolerance:
             raise Rejected(f"末端越程 · {label} · 沿向 {along:.2f} mm > {abs(mm)+tolerance:.2f} mm")
-        if lateral > lateral_stop:
-            raise Rejected(f"末端侧偏停控 · {label} · 侧偏约 {lateral:.2f} mm（超过停控线 {lateral_stop:.2f} mm），沿向 {along:.2f} mm")
         pair = matched_tip(sample, self.side, self.ik, at_rest=not self.commanded)
         stamp = pair["stamp"]
         if self.last_pair is not None and (stamp < self.last_pair or now-self.last_fresh >= .1):
@@ -246,12 +241,13 @@ class Jog:
             raise Rejected(f"末端进度偏差 · {label} · 实测 {along:.2f} mm，参考 {reference:.2f} mm，"
                            f"允许差 {limit:.2f} mm，配对时差 {pair['skew_ms']:.1f} ms")
         self.fields["displacement_mm"] = delta[self.axis]
+        self.fields["lateral_mm"] = lateral
         self.progress = min(.99, max(0., along / abs(mm)))
         notice = None
         if lateral > lateral_warning and not self.lateral_warned:
             notice = (f"末端侧偏提醒 · {label} · 侧偏约 {lateral:.2f} mm（超过提醒线 {lateral_warning:.2f} mm），"
                       f"沿向 {along:.2f} mm，仅提醒")
-        return 1000 * math.dist(point, self.ee_goal), tolerance, notice
+        return 1000 * abs(point[self.axis] - self.axis_goal), tolerance, notice
 
     def publish(self, bridge, sample, now, clock, deadline, send):
         fb = sample["data"]["feedback"]["arm_" + self.side]
@@ -271,13 +267,13 @@ class Jog:
         pose = [a + d * scale for a, d in zip(self.start, self.offset)]
         if dt < 0 or separation(pose, self.last) > dt * JOG_SPEED + 1e-12:
             raise Rejected("单帧关节变化超过速度限制")
-        if self.ee_goal is None:
+        if self.axis_goal is None:
             j = self.fields["joint"] - 1
             self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
         close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
         notice = None
-        if self.ee_goal is not None:
+        if self.axis_goal is not None:
             error, tolerance, notice = self.check_path(ee_position(sample, self.side), sample, now)
             self.command_fraction = scale
             # Never send an extra point if the numerical check stalled after
@@ -289,12 +285,13 @@ class Jog:
             if end >= deadline or end - now > PERIOD or oldest + end - now >= .10:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             pair = sample["aligned"][self.side]
-            close = (close and error <= tolerance
-                     and 1000 * math.dist(pair["point"], self.ee_goal) <= tolerance
+            paired_error = 1000 * abs(pair["point"][self.axis] - self.axis_goal)
+            close = (close and max(error, paired_error) <= tolerance
                      and separation(pair["pos"], self.target) < math.radians(.3))
         if now - self.started > self.duration + 0.6:
-            if self.ee_goal is not None:
-                raise Rejected(f"末端未在限定时间内停稳，位置误差 {error:.2f} mm")
+            if self.axis_goal is not None:
+                raise Rejected(f"末端未在限定时间内停稳，轴向误差 {error:.2f} mm，"
+                               f"配对轴向误差 {paired_error:.2f} mm")
             raise Rejected("关节步进超时")
         self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
@@ -307,7 +304,7 @@ class Jog:
             # The first goal publication supplies the baseline. Each standstill
             # observation thereafter requires fresh frames on every relevant stream.
             frames = (sample["frames"]["arm_" + self.side],)
-            if self.ee_goal is not None:
+            if self.axis_goal is not None:
                 frames += (sample["frames"]["ee_" + self.side], self.last_pair)
             if not close or self.settle_frames is None:
                 self.settled = 0
@@ -404,7 +401,7 @@ class Guard:
             self.check_arm(sample, self.jog.side)
             if separation(self.jog.torso, sample["torso"]) > 0.003:
                 raise Rejected("躯干姿态发生变化")
-            if self.jog.ee_goal is not None:
+            if self.jog.axis_goal is not None:
                 ee_position(sample, self.jog.side)
 
     @staticmethod
@@ -520,7 +517,7 @@ class Guard:
             if refused is not None:
                 # No command for this target has been issued. Never auto-retry.
                 return refused, basis
-            fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0.)
+            fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0., lateral_mm=0.)
             now = end
         self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik)
 
@@ -640,7 +637,8 @@ class Guard:
         if self.jog and self.jog.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send):
             fields = self.jog.fields
             message = ("关节步进完成" if self.jog.key == "arm_jog" else
-                       f"末端位移完成 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm")
+                       f"末端轴向到位 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm，"
+                       f"侧偏 {fields['lateral_mm']:.2f} mm")
             self.complete(self.jog.key, fields, message)
             self.jog = None
         if self.grip:
