@@ -1,4 +1,4 @@
-"""Single-client ROS 2 controls. The launcher prepends ros.py before running this file."""
+"""ROS 2 controls. The SSH launcher prepends the transport and motion modules."""
 import json
 import math
 import os
@@ -9,9 +9,13 @@ import signal
 import socket
 import time
 
+if __package__:
+    from .kinematics import ArmKinematics
+    from .step import DistanceStep
+
 
 PERIOD = 0.02
-STATUS_PERIOD = 0.15
+STATUS_PERIOD = 0.10
 MAX_STAMP_AGE = 0.45
 MAX_PULSE_AGE = 0.35
 TURN_SPEED = {0.03: 0.1, 0.06: 0.2, 0.1: 0.3}
@@ -28,6 +32,8 @@ LEFT_LIMITS = ((-4.4331467075, 1.2915467075), (-0.1570467075, 3.1241467075),
                (-1.5533467075, 1.5533467075))
 LIMITS = {"left": LEFT_LIMITS, "right": (LEFT_LIMITS[0], (-3.1241467075, 0.1570467075), *LEFT_LIMITS[2:])}
 JOG_SPEED = 0.15  # rad/s
+JOG_ACCEL = 0.5   # rad/s²
+JOG_JERK = 2.5    # rad/s³
 
 
 class Rejected(Exception):
@@ -112,37 +118,94 @@ def readiness(sample, armed):
     return ""
 
 
-class Jog:
-    """One joint only. Smooth start/end; hold the other six at their initial pose."""
-    def __init__(self, side, joint, delta, feedback, now):
-        if type(joint) is not int or not 1 <= joint <= 7 or abs(delta) not in (1, 2, 5):
-            raise Rejected("关节步进超出允许范围")
-        if not vector(feedback.get("vel"), 7) or max(map(abs, feedback["vel"])) > 0.10:
-            raise Rejected("机械臂仍在运动或速度反馈缺失")
-        self.side, self.index = side, joint - 1
-        self.start = list(feedback["pos"])
-        self.last = self.start.copy()
-        self.amount = math.radians(delta)
-        self.target = self.start[self.index] + self.amount
-        for i, (lo, hi) in enumerate(LIMITS[side]):
-            if not lo <= self.start[i] <= hi or (i == self.index and not lo <= self.target <= hi):
-                raise Rejected("关节已接近限位")
-        self.started = now
-        # Peak derivative of the quintic interpolation below is 1.875.
-        self.duration = max(0.5, 1.875 * abs(self.amount) / JOG_SPEED)
+def arm_limits(side, sdk_limits):
+    # Fallback values may narrow, but never widen, the robot's URDF limits.
+    found = sdk_limits.get(side, LIMITS[side])
+    if (not isinstance(found, (tuple, list)) or len(found) != 7
+            or any(not isinstance(pair, (tuple, list)) or not vector(list(pair), 2) for pair in found)):
+        raise Rejected("机械臂关节限位无效")
+    return [(max(lo, low), min(hi, high)) for (lo, hi), (low, high) in zip(LIMITS[side], found)]
 
-    def publish(self, bridge, feedback, now):
-        elapsed = now - self.started
-        u = min(1.0, elapsed / self.duration)
-        pose = self.start.copy()
-        pose[self.index] += self.amount * (u ** 3 * (10 - 15 * u + 6 * u ** 2))
-        if (not vector(feedback.get("vel"), 7) or max(map(abs, feedback["vel"])) > 0.40
-                or max(abs(a - b) for a, b in zip(self.last, feedback["pos"])) > 0.035
-                or elapsed > self.duration + 0.6):
-            raise Rejected("关节跟踪异常或步进超时")
+
+def separation(a, b):
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def ee_position(sample, side):
+    key = "ee_" + side
+    data = sample["data"]
+    age = data["ros"]["feedback_age_s"].get(key)
+    if data["feedback"].get(key, {}).get("frame") != "base_link":
+        raise Rejected("末端坐标系未确认，请检查 base_link 反馈")
+    pos = data["feedback"][key].get("pos")
+    if not vector(pos, 3) or not number(age) or not 0 <= age < 0.1:
+        raise Rejected("末端位置反馈缺失或过期")
+    return list(pos)
+
+
+class Jog:
+    """Synchronized joint trajectory for both a single axis and a solved end pose."""
+    def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None):
+        if not vector(target, 7):
+            raise Rejected("机械臂目标无效")
+        for q, goal, (lo, hi) in zip(start, target, limits):
+            if not (lo <= q <= hi and lo <= goal <= hi):
+                raise Rejected("关节已接近限位")
+        peak = separation(start, target)
+        if not 1e-6 < peak <= math.radians(5) + 1e-12:
+            raise Rejected("单关节位移无效或超过 5°")
+        self.side, self.torso, self.limits = side, torso, limits
+        self.start, self.target, self.last = start, target, start
+        self.offset = [b - a for a, b in zip(start, target)]
+        self.started = self.last_tick = now
+        self.elapsed = self.progress = 0.0
+        self.settled = 0
+        self.commanded = False
+        self.fields = fields
+        self.key = "ee_step" if ee_start is not None else "arm_jog"
+        self.ee_goal = None
+        if ee_start is not None:
+            self.ee_goal = ee_start.copy()
+            self.ee_goal["xyz".index(fields["axis"])] += fields["mm"] / 1000
+        # Max absolute derivatives of 35u^4 - 84u^5 + 70u^6 - 20u^7.
+        # One duration for all axes. Speed, acceleration and jerk vanish at both ends.
+        self.duration = max(0.7, 2.1875 * peak / JOG_SPEED, math.sqrt(7.514 * peak / JOG_ACCEL),
+                            (52.5 * peak / JOG_JERK) ** (1 / 3))
+
+    def publish(self, bridge, sample, now):
+        fb = sample["data"]["feedback"]["arm_" + self.side]
+        pos = fb["pos"]
+        if (not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.40
+                or separation(self.last, pos) > (0.035 if self.commanded else 0.0015)):
+            raise Rejected("关节跟踪异常")
+        # Do not catch up after a delayed tick. The timeout runs on real time.
+        dt = min(PERIOD, now - self.last_tick)
+        self.last_tick = now
+        self.elapsed += dt
+        u = min(1.0, self.elapsed / self.duration)
+        h = min(u, 1 - u)
+        scale = h**4 * (35 - h * (84 - h * (70 - 20 * h)))
+        if u > .5:
+            scale = 1 - scale
+        pose = [a + d * scale for a, d in zip(self.start, self.offset)]
+        if dt < 0 or separation(pose, self.last) > dt * JOG_SPEED + 1e-12:
+            raise Rejected("单帧关节变化超过速度限制")
+        fraction = sum((q - a) * d for q, a, d in zip(pos, self.start, self.offset))
+        self.progress = min(.99, max(0., fraction / sum(d*d for d in self.offset)))
+        close = (u == 1 and separation(self.target, pos) < math.radians(0.3)
+                 and max(map(abs, fb["vel"])) < 0.05)
+        if self.ee_goal is not None:
+            error = 1000 * math.dist(ee_position(sample, self.side), self.ee_goal)
+            close = close and error <= max(.5, min(1.5, .15 * abs(self.fields["mm"])))
+        if now - self.started > self.duration + 0.6:
+            if self.ee_goal is not None:
+                raise Rejected(f"末端未在限定时间内停稳，位置误差 {error:.2f} mm")
+            raise Rejected("关节步进超时")
+        self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
         self.last = pose
-        return u == 1 and abs(self.target - feedback["pos"][self.index]) < math.radians(0.3)
+        self.settled = self.settled + 1 if close else 0
+        return self.settled >= 3
 
     def hold(self, bridge):
         data = bridge.snapshot()["data"]
@@ -150,11 +213,10 @@ class Jog:
         pos = data["feedback"][key]["pos"]
         age = data["ros"]["feedback_age_s"][key]
         if (not vector(pos, 7) or not number(age) or not 0 <= age <= 0.15
-                or any(abs(a - b) > 0.035 for a, b in zip(pos, self.last))):
-            # An outlier is unsafe both as a new goal and as a reference for
-            # moving back to an old pose. Continue chassis braking only.
+                or separation(pos, self.last) > 0.035):
+            # Do not chase an implausible reading during cancellation.
             return False
-        hold = [max(lo, min(hi, p)) for (lo, hi), p in zip(LIMITS[self.side], pos)]
+        hold = [max(lo, min(hi, p)) for (lo, hi), p in zip(self.limits, pos)]
         bridge.arm(self.side, hold, 0.08)
         return True
 
@@ -166,7 +228,9 @@ class Guard:
         self.clock, self.sleep, self.acquire = clock, sleep, lock
         self.block = ("机器人型号未经确认" if model != "R1PRO" else
                       "SDK 版本未经确认" if sdk != "2.4.0" else "")
-        self.lock = self.jog = self.grip = None
+        self.ik = ArmKinematics()
+        self.lock = self.jog = self.grip = self.step = None
+        self.completed = {}
         self.enabled = self.exiting = False
         self.stamps = {}
         self.serial = self.next_report = self.next_output = self.next_brake = 0
@@ -190,7 +254,7 @@ class Guard:
                             action()
                         except Exception:
                             failed = True
-                    if self.jog:
+                    if self.jog and self.jog.commanded:
                         try:
                             if not self.jog.hold(self.bridge):
                                 failed = True
@@ -199,7 +263,8 @@ class Guard:
                     self.sleep(PERIOD)
         finally:
             self.enabled = False
-            self.jog = self.grip = self.epoch = None
+            self.jog = self.grip = self.step = self.epoch = None
+            self.completed.clear()
             self.velocity = ZERO
             try:
                 self.bridge.close()
@@ -221,8 +286,30 @@ class Guard:
             raise Rejected("控制心跳超时")
         if (self.jog or self.grip) and not stationary(sample["data"]["feedback"]):
             raise Rejected("底盘未静止，已停止上肢动作")
-        if self.jog and sample["data"]["ros"]["feedback_age_s"]["arm_" + self.jog.side] > 0.10:
+        ages = sample["data"]["ros"]["feedback_age_s"]
+        if self.step and ages["chassis"] >= 0.10:
+            raise Rejected("底盘速度反馈过期")
+        if self.jog:
+            self.check_arm(sample, self.jog.side)
+            if separation(self.jog.torso, sample["torso"]) > 0.003:
+                raise Rejected("躯干姿态发生变化")
+            if self.jog.ee_goal is not None:
+                ee_position(sample, self.jog.side)
+
+    @staticmethod
+    def check_arm(sample, side):
+        ages = sample["data"]["ros"]["feedback_age_s"]
+        age = ages.get("torso")
+        if not number(age) or not 0 <= age < 0.10 or ages["arm_" + side] >= 0.10:
             raise Rejected("关节反馈延迟过高")
+
+    def step_fields(self):
+        return dict(dir=self.step.dir, mm=self.step.mm, traveled_mm=self.step.traveled_mm)
+
+    def complete(self, key, fields, message):
+        self.completed[key] = dict(active=False, status="done", progress=1., **fields)
+        self.next_report = 0
+        self.send(event("info", message))
 
     def report(self, sample, now):
         mode = "armed" if self.enabled else ("arming" if self.lock else "disarmed")
@@ -230,12 +317,18 @@ class Guard:
         if mode == "arming":
             reason = "正在等待 ROS 控制接口"
         state = dict(mode=mode, brake_engaged=None, has_owner=bool(self.lock), is_owner=bool(self.lock))
-        idle = dict(active=False, status="idle")
-        jog = self.jog
-        arm_jog = (dict(active=True, status="running", arm=jog.side, joint=jog.index + 1,
-                        delta_deg=round(math.degrees(jog.amount))) if jog else idle)
-        data = dict(sample["data"], state=state, step=idle, ee_step=idle, arm_jog=arm_jog,
-                    version="ROS 2 Humble", dry_run=False)
+        motions = {key: dict(active=False, status="idle", progress=0.)
+                   for key in ("step", "arm_jog", "ee_step")}
+        motions.update(self.completed)
+        if self.jog:
+            motions[self.jog.key] = dict(active=True, status="running", progress=self.jog.progress,
+                                         **self.jog.fields)
+        if self.step:
+            motions["step"] = dict(active=True, status="running", progress=self.step.progress,
+                                   **self.step_fields())
+        motions["ee_step"] = dict(motions["ee_step"], reason=self.ik.reason)
+        data = dict(sample["data"], state=state, grip={"active": bool(self.grip)}, **motions,
+                    joint_limits={**self.ik.limits, **{k: arm_limits(k, self.ik.limits) for k in LIMITS}}, version="ROS 2 Humble", dry_run=False)
         self.serial = max(self.serial + 1, int(now * 1000))
         self.stamps = {k: v for k, v in self.stamps.items() if now - v[0] < MAX_STAMP_AGE}
         if reason:
@@ -246,6 +339,51 @@ class Guard:
         self.send(dict(type="status", data=data, mode=sample["mode"], torso=sample["torso"],
                        hdas=sample["hdas"], sdk=self.sdk, stamp=self.serial,
                        reason=reason, enabled=self.enabled))
+
+    def start_jog(self, cmd, sample, now, expires):
+        side = cmd["arm"]
+        self.check_arm(sample, side)
+        fb = sample["data"]["feedback"]["arm_" + side]
+        if not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.10:
+            raise Rejected("机械臂仍在运动或速度反馈缺失")
+        start, torso = list(fb["pos"]), list(sample["torso"])
+        ee_start = None
+        if cmd["op"] == "jog":
+            joint, delta = cmd.get("joint"), cmd.get("delta")
+            if (type(joint) is not int or not 1 <= joint <= 7
+                    or type(delta) is not int or abs(delta) not in (1, 2, 5)):
+                raise Rejected("关节步进超出允许范围")
+            target = start.copy()
+            target[joint - 1] += math.radians(delta)
+            fields = dict(arm=side, joint=joint, delta_deg=delta)
+        else:
+            axis, mm = cmd.get("axis"), cmd.get("mm")
+            if axis not in ("x", "y", "z") or type(mm) is not int or not 1 <= abs(mm) <= 20:
+                raise Rejected("末端步进参数无效")
+            if self.ik.reason:
+                raise Rejected(self.ik.reason)
+            ee_start = ee_position(sample, side)
+            try:
+                target = self.ik.solve(side, start.copy(), axis, mm, torso.copy())
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+            # Solving may span multiple feedback callbacks. Revalidate the
+            # actual starting pose, interlocks and deadlines before any command.
+            fresh = self.bridge.snapshot()
+            end = self.clock()
+            self.verify(fresh, end)
+            self.check_arm(fresh, side)
+            current = fresh["data"]["feedback"]["arm_" + side]
+            if end - now > PERIOD or end >= expires:
+                raise Rejected("末端求解超时")
+            if (not stationary(fresh["data"]["feedback"]) or not vector(current.get("vel"), 7)
+                    or max(map(abs, current["vel"])) > .10 or separation(start, current["pos"]) > .0015
+                    or separation(torso, fresh["torso"]) > .0015
+                    or math.dist(ee_start, ee_position(fresh, side)) > .0005):
+                raise Rejected("末端求解期间机器人姿态发生变化")
+            fields = dict(arm=side, axis=axis, mm=mm)
+            now = end
+        self.jog = Jog(side, start, target, arm_limits(side, self.ik.limits), torso, now, fields, ee_start)
 
     def command(self, cmd, sample, now):
         if not isinstance(cmd, dict):
@@ -273,21 +411,36 @@ class Guard:
             if (not number(speed) or speed not in TURN_SPEED
                     or not isinstance(direction, str) or direction not in DIRECTIONS):
                 raise Rejected("无效的底盘指令")
-            if direction != "stop" and (self.jog or self.grip):
-                raise Rejected("机械臂或夹爪动作期间禁止移动底盘")
+            if direction != "stop" and (self.jog or self.grip or self.step):
+                raise Rejected("不能同时执行手动移动和步进动作")
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
             self.pulse_deadline = min(now + MAX_PULSE_AGE, issued[0] + MAX_STAMP_AGE)
             return
         fb = sample["data"]["feedback"]
-        if self.velocity != ZERO or self.jog or self.grip or not stationary(fb):
+        if self.velocity != ZERO or self.step or self.jog or self.grip or not stationary(fb):
             raise Rejected("请等待上一次动作结束，且底盘静止")
+        self.completed.clear()
+        self.next_report = 0
+        if op == "step":
+            direction, mm, speed = cmd.get("dir"), cmd.get("mm"), cmd.get("speed")
+            if (direction not in ("forward", "back", "left", "right") or type(mm) is not int
+                    or not 10 <= mm <= 300 or not number(speed) or speed not in TURN_SPEED):
+                raise Rejected("底盘步进参数无效")
+            try:
+                self.step = DistanceStep(direction, mm, speed, sample, now)
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+            self.step_bound = tuple(x * speed for x in DIRECTIONS[direction])
+            self.send(event("info", f"开始底盘步进 {mm} mm"))
+            return
         side, delta = cmd.get("arm"), cmd.get("delta")
-        if side not in ("left", "right") or type(delta) is not int:
+        if side not in ("left", "right"):
             raise Rejected("无效的机械臂或夹爪指令")
-        if op == "jog":
-            self.jog = Jog(side, cmd.get("joint"), delta, fb["arm_" + side], now)
-        elif op == "grip" and abs(delta) in (2, 5, 10):
+        if op in ("jog", "ee"):
+            self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
+            self.send(event("info", "开始关节步进" if op == "jog" else "开始末端位移"))
+        elif op == "grip" and type(delta) is int and abs(delta) in (2, 5, 10):
             pos = fb["gripper_" + side]["pos"]
             if not -1 <= pos <= 101:
                 raise Rejected("夹爪位置反馈异常")
@@ -315,18 +468,32 @@ class Guard:
         if now < self.next_output:
             return
         self.next_output = max(self.next_output + PERIOD, now + 0.5 * PERIOD)
-        self.bridge.drive(*self.velocity)
+        velocity = self.velocity
+        if self.step:
+            try:
+                velocity = self.step.update(sample, now)
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+            if (not isinstance(velocity, (tuple, list)) or not vector(list(velocity), 3)
+                    or any(not min(0, cap) <= value <= max(0, cap)
+                           for value, cap in zip(velocity, self.step_bound))
+                    or (self.step.done and any(velocity))):
+                raise Rejected("底盘步进速度或方向异常")
+        self.bridge.drive(*velocity)
         if now >= self.next_brake:
             self.bridge.brake(False)
             self.next_brake = now + 0.1
-        if self.jog:
-            feedback = sample["data"]["feedback"]["arm_" + self.jog.side]
-            if self.jog.publish(self.bridge, feedback, now):
-                self.jog = None
-                self.send(event("info", "关节步进完成"))
+        if self.step and self.step.done:
+            self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
+            self.step = None
+        if self.jog and self.jog.publish(self.bridge, sample, now):
+            self.complete(self.jog.key, self.jog.fields,
+                          "关节步进完成" if self.jog.key == "arm_jog" else "末端位移完成")
+            self.jog = None
         if self.grip:
             if now >= self.grip["until"]:
                 self.grip = None
+                self.next_report = 0
             elif now >= self.grip["next"]:
                 self.bridge.grip(self.grip["side"], self.grip["target"])
                 self.grip["next"] = now + 0.1

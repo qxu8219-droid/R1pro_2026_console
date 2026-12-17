@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bridge import guard
+from bridge.step import DistanceStep
 
 
 class FakeROS:
@@ -17,10 +18,12 @@ class FakeROS:
         self.fb = {
             "arm_left": {"pos": [0.0] * 7, "vel": [0.0] * 7},
             "arm_right": {"pos": [0.0] * 7, "vel": [0.0] * 7},
+            "ee_left": {"pos": [0.0] * 3, "frame": "base_link"}, "ee_right": {"pos": [0.0] * 3, "frame": "base_link"},
             "gripper_left": {"pos": 50.0}, "gripper_right": {"pos": 99.0},
             "chassis": {"vx": 0, "vy": 0, "wz": 0}, "faults": {"active": []}, "bms": {},
         }
-        self.ros = {"online": True, "control_ready": True, "feedback_age_s": dict.fromkeys(self.fb, 0.02)}
+        self.ros = {"online": True, "control_ready": True,
+                    "feedback_age_s": dict.fromkeys([*self.fb, "torso"], 0.02)}
         self.sample = dict(mode=5, hdas=0, torso=[0.0] * 4, epoch=0, reason="",
                            data={"ros": self.ros, "feedback": self.fb})
 
@@ -62,6 +65,14 @@ class FakeROS:
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
+        self.ik = Mock(reason="", limits={})
+        self.ik.solve.return_value = [0.03, -0.01, 0.04, 0.01, 0.02, -0.05, 0.01]
+        self.step = Mock(dir="left", mm=40, progress=0.0, traveled_mm=0.0, done=False)
+        self.step.update.return_value = (0.0, 0.025, 0.0)
+        for name, obj in [("ArmKinematics", self.ik), ("DistanceStep", self.step)]:
+            factory = patch.object(guard, name, return_value=obj)
+            factory.start()
+            self.addCleanup(factory.stop)
         self.b = FakeROS()
         self.lock = Mock()
         self.out = []
@@ -237,7 +248,7 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
         self.assertEqual(self.b.sent.count(("drive", 0, 0.1, 0)), 4)
 
-    def test_single_joint_quintic_motion(self):
+    def test_single_joint_smooth_motion(self):
         self.arm()
         self.command("jog", arm="right", joint=7, delta=-5)
         prev = [0.0] * 7
@@ -278,7 +289,7 @@ class GuardTests(unittest.TestCase):
     def test_jog_stall_aborts_and_holds_measured_pose(self):
         self.arm()
         self.command("jog", arm="left", joint=1, delta=1)
-        for _ in range(60):
+        for _ in range(80):
             self.pulse()
             if not self.guard.enabled:
                 break
@@ -326,6 +337,7 @@ class GuardTests(unittest.TestCase):
         self.arm()
         self.b.fb["gripper_left"]["pos"] = 48.1
         self.command("grip", arm="left", delta=-10)
+        self.assertTrue(self.out[-1]["data"]["grip"]["active"])
         self.pulse()
         self.assertIn(("grip", "left", 38.1), self.b.sent)
         self.pulse("back")
@@ -365,6 +377,248 @@ class GuardTests(unittest.TestCase):
             self.pulse()
         self.assert_released()
         self.assertEqual(self.out[-1]["level"], "warn")
+
+    def test_septic_trajectory_bounds_and_common_progress(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=-10)
+        self.assertTrue(self.out[-1]["data"]["ee_step"]["active"])
+        self.ik.solve.assert_called_once_with("left", [0.0] * 7, "x", -10, [0.0] * 4)
+        target = self.ik.solve.return_value
+        positions = [0.0] * 4
+        while self.guard.jog and len(positions) < 100:
+            self.b.advance(0.02)
+            self.command("pulse", dir="stop", speed=0.03)
+            pose = [m for m in self.b.sent if m[0] == "arm"][-1][2]
+            self.b.fb["arm_left"]["pos"] = pose
+            self.b.fb["ee_left"]["pos"][0] = -0.01 * pose[5] / target[5]
+            positions.append(pose[5])
+            for q, goal in zip(pose, target):
+                self.assertAlmostEqual(q / goal, pose[5] / target[5])
+        self.assertAlmostEqual(positions[-1], target[5])
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(self.out[-1]["data"]["ee_step"]["active"])
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["progress"], 1)
+        values = positions + [positions[-1]] * 4
+        for limit in (0.15, 0.5, 2.5):
+            values = [(b - a) / 0.02 for a, b in zip(values, values[1:])]
+            self.assertLessEqual(max(map(abs, values)), limit + 1e-9)
+
+    def test_delayed_frame_cannot_jump_to_catch_up(self):
+        self.arm()
+        self.command("jog", arm="right", joint=7, delta=5)
+        for _ in range(29):
+            self.pulse()
+            self.b.fb["arm_right"]["pos"] = self.guard.jog.last
+        previous = self.guard.jog.last[6]
+        self.b.advance(0.065)
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertLessEqual(self.guard.jog.last[6] - previous, 0.15 * 0.02)
+
+    def test_jog_and_grip_status_update_without_poll_wait(self):
+        self.arm()
+        self.command("jog", arm="right", joint=7, delta=1)
+        self.assertTrue(self.out[-1]["data"]["arm_jog"]["active"])
+        self.assertFalse(self.out[-1]["data"]["grip"]["active"])
+        self.assertEqual(self.out[-2]["level"], "info")
+        self.command("grip", arm="left", delta=2)
+        self.assert_released()
+
+    def test_sdk_limits_can_only_restrict_joint_target(self):
+        self.ik.limits = {"left": list(guard.LIMITS["left"])}
+        self.ik.limits["left"][3] = (-1, 0.01)
+        self.arm()
+        self.assertEqual(self.out[-1]["data"]["joint_limits"]["left"][3], (-1, 0.01))
+        self.command("jog", arm="left", joint=4, delta=1)
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_ik_missing_only_disables_cartesian_controls(self):
+        self.ik.reason = "缺少 URDF"
+        self.arm()
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["reason"], self.ik.reason)
+        self.command("jog", arm="right", joint=7, delta=1)
+        self.pulse()
+        self.assertTrue(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_missing_ik_does_not_attempt_solve_or_publish(self):
+        self.ik.reason = "缺少 URDF"
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=10)
+        self.ik.solve.assert_not_called()
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_ik_failures_cannot_publish(self):
+        self.arm()
+        self.ik.solve.side_effect = ValueError("无可行解")
+        self.command("ee", arm="left", axis="z", mm=5)
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_unsafe_ik_targets_are_refused(self):
+        for goal in [[math.nan] * 7, [0.0] * 7, [0.0] * 6, [math.radians(5.01)] * 7]:
+            with self.subTest(goal=goal):
+                self.ik.solve.return_value = goal
+                self.command("arm")
+                self.assertTrue(self.guard.enabled)
+                self.command("ee", arm="right", axis="z", mm=-3)
+                self.assertFalse(self.guard.enabled)
+                self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+                self.guard.tick()
+
+    def test_ik_must_recheck_fresh_feedback_before_publication(self):
+        self.arm()
+
+        def unexpected_motion(*args):
+            self.b.fb["arm_left"]["pos"][3] = 0.01
+            return [0.02] * 7
+
+        self.ik.solve.side_effect = unexpected_motion
+        self.command("ee", arm="left", axis="x", mm=10)
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_late_ik_answer_is_discarded(self):
+        self.arm()
+        self.ik.solve.side_effect = lambda *_: self.b.advance(0.03) or [0.02] * 7
+        self.command("ee", arm="right", axis="y", mm=20)
+        self.assert_released()
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_torso_motion_interrupts_ee(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=10)
+        self.pulse()
+        self.b.sample["torso"][2] += 0.02
+        self.pulse()
+        self.assert_released()
+
+    def test_ee_feedback_must_match_joint_motion(self):
+        self.arm()
+        self.command("ee", arm="left", axis="x", mm=10)
+        for _ in range(100):
+            self.pulse()
+            if self.guard.jog is None:
+                break
+            self.b.fb["arm_left"]["pos"] = self.guard.jog.last
+        self.assert_released()
+        self.assertIn("末端", self.out[-1]["message"])
+
+    def test_ee_rejects_unconfirmed_frame(self):
+        self.arm()
+        self.b.fb["ee_left"]["frame"] = "torso_link4"
+        self.command("ee", arm="left", axis="x", mm=2)
+        self.assert_released()
+        self.ik.solve.assert_not_called()
+
+    def test_ee_argument_boundaries(self):
+        for axis, mm in [("x", 0), ("z", -21), ("x", True), ("y", 1.2), ("pitch", 1)]:
+            self.command("arm")
+            self.command("ee", arm="left", axis=axis, mm=mm)
+            self.assertFalse(self.guard.enabled)
+            self.guard.tick()
+        self.ik.solve.assert_not_called()
+
+    def test_step_preserves_heartbeat_and_signals_completion(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        guard.DistanceStep.assert_called_once_with("left", 40, 0.03, self.b.sample, self.b.now)
+        self.assertTrue(self.out[-1]["data"]["step"]["active"])
+        self.assertEqual(self.out[-2]["level"], "info")
+        self.step.progress, self.step.traveled_mm = 0.5, 20.0
+        for _ in range(9):
+            self.pulse()
+        self.assertIn(("drive", 0, 0.025, 0), self.b.sent)
+        self.assertEqual(self.out[-1]["data"]["step"]["progress"], 0.5)
+        self.step.progress, self.step.traveled_mm = 1.0, 40.0
+        self.step.done, self.step.update.return_value = True, (0, 0, 0)
+        self.pulse()
+        self.assertFalse(self.out[-1]["data"]["step"]["active"])
+        self.assertEqual(self.out[-1]["data"]["step"]["traveled_mm"], 40)
+        self.assertEqual(self.out[-2]["level"], "info")
+        self.assertTrue(self.guard.enabled)
+        self.pulse("forward")
+        self.assertIn(("drive", 0.03, 0, 0), self.b.sent)
+
+    def test_real_planner_uses_simulated_chassis_feedback_to_finish_step(self):
+        self.arm()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            self.command("step", dir="back", mm=40, speed=0.06)
+            for _ in range(180):
+                self.pulse()
+                drive = [m for m in self.b.sent if m[0] == "drive"][-1]
+                self.assertLessEqual(-0.06, drive[1])
+                self.assertLessEqual(drive[1], 0)
+                self.assertEqual(drive[2:], (0, 0))
+                self.b.fb["chassis"]["vx"] = drive[1]
+                if self.guard.step is None:
+                    break
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.step)
+        self.assertEqual(self.b.fb["chassis"]["vx"], 0.0)
+        self.assertAlmostEqual(self.out[-1]["data"]["step"]["traveled_mm"], 40, delta=3)
+
+    def test_lost_step_heartbeat_stops_all_motion(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        for _ in range(18):
+            self.b.advance(0.02)
+            self.guard.tick()
+        self.assert_released()
+        self.assertIsNone(self.guard.step)
+
+    def test_step_rejects_bad_input(self):
+        for direction, mm, speed in [
+            ("left", 9, 0.03), ("back", 301, 0.03), ("right", 30.5, 0.03),
+            ("forward", 300, 0.2), ("turn_right", 20, 0.06),
+        ]:
+            self.command("arm")
+            self.command("step", dir=direction, mm=mm, speed=speed)
+            self.assertFalse(self.guard.enabled)
+            self.guard.tick()
+        guard.DistanceStep.assert_not_called()
+
+    def test_step_is_exclusive_with_manual_drive(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        self.pulse("forward")
+        self.assert_released()
+        self.assertIsNone(self.guard.step)
+        self.assertNotIn(("drive", 0.03, 0, 0), self.b.sent)
+
+    def test_step_is_exclusive_with_ee(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        self.command("ee", arm="left", axis="x", mm=3)
+        self.assert_released()
+        self.ik.solve.assert_not_called()
+
+    def test_step_validates_command_even_after_planner(self):
+        for v in [(0, 0.04, 0), (0, -0.02, 0), (0.01, 0.02, 0), (0, 0, 0.01), (0, math.nan, 0)]:
+            self.step.update.return_value = v
+            self.command("arm")
+            self.command("step", dir="left", mm=40, speed=0.03)
+            self.pulse()
+            self.assertFalse(self.guard.enabled)
+            self.assertNotIn(("drive", *v), self.b.sent)
+            self.guard.tick()
+
+    def test_step_planner_failure_safely_disarms(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        self.step.update.side_effect = ValueError("反馈失效")
+        self.pulse()
+        self.assert_released()
+        self.assertEqual(self.out[-1]["message"], "反馈失效")
+
+    def test_step_requires_fresh_chassis(self):
+        self.arm()
+        self.command("step", dir="left", mm=40, speed=0.03)
+        self.b.ros["feedback_age_s"]["chassis"] = 0.18
+        self.pulse()
+        self.assert_released()
+        self.step.update.assert_not_called()
 
 
 if __name__ == "__main__":

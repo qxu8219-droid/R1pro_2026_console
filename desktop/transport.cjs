@@ -16,23 +16,27 @@ function validateCommand(c) {
   if (!Number.isSafeInteger(c.stamp) || c.stamp < 0) return false
   if (c.op === 'arm') return true
   if (c.op === 'pulse') return directions.includes(c.dir) && [0.03, 0.06, 0.1].includes(c.speed)
+  if (c.op === 'step') return ['forward','back','left','right'].includes(c.dir) &&
+    Number.isInteger(c.mm) && c.mm >= 10 && c.mm <= 300 && [0.03,0.06,0.1].includes(c.speed)
   if (c.arm !== 'left' && c.arm !== 'right') return false
+  if (c.op === 'ee') return ['x','y','z'].includes(c.axis) &&
+    Number.isInteger(c.mm) && c.mm !== 0 && Math.abs(c.mm) <= 20
   if (!Number.isInteger(c.delta)) return false
   if (c.op === 'grip') return [2, 5, 10].includes(Math.abs(c.delta))
   return c.op === 'jog' && [1, 2, 5].includes(Math.abs(c.delta)) &&
     Number.isInteger(c.joint) && c.joint >= 1 && c.joint <= 7
 }
 
-// Only these two bundled programs are executable. No renderer data enters a shell.
+// Only these bundled programs are executable. No renderer data enters a shell.
 function commandFor(name) {
   if (!['guard', 'model', 'camera'].includes(name)) throw Error('无效程序')
-  const files = name === 'guard' ? ['ros','guard'] : [name]
+  const files = name === 'guard' ? ['ros','kinematics','step','guard'] : [name]
   const source = files.map(f => readFileSync(path.join(__dirname, '../bridge', f + '.py'),'utf8')).join('\n')
   const code = Buffer.from(source).toString('base64')
   const ros = name !== 'model' ? [
     'source /opt/ros/humble/setup.bash >/dev/null',
     'source "$HOME/galaxea/sdk/setup.bash" >/dev/null',
-    'export ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTRTPS_DEFAULT_PROFILES_FILE=/opt/galaxea/find_server/super_client_profile.xml',
+    'export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTRTPS_DEFAULT_PROFILES_FILE=/opt/galaxea/find_server/super_client_profile.xml',
     'unset ROS_DISCOVERY_SERVER FASTDDS_DEFAULT_PROFILES_FILE',
   ] : []
   return [...ros, `exec /usr/bin/python3 -Bu -c "import base64;exec(compile(base64.b64decode('${code}'),'<r1-${name}>','exec'))"`].join(' && ')
@@ -136,19 +140,28 @@ class RobotSession {
     this.modelBusy = true
     try {
       const bytes = await new Promise((resolve, reject) => {
-        let size = 0, parts = [], channel
+        let size = 0, parts = [], channel, finished = false
         const timer = setTimeout(() => fail(), 45000)
-        function fail() { clearTimeout(timer); reject(Error('模型读取失败')); channel?.close() }
+        function fail() {
+          if (finished) return
+          finished = true
+          clearTimeout(timer)
+          reject(Error('模型读取失败'))
+          channel?.close()
+        }
         this.client.exec(commandFor('model'), (err, stream) => {
-          if (err || this.closed) { stream?.close(); return fail() }
+          if (err || this.closed || finished) { stream?.close(); return fail() }
           channel = stream
           stream.stderr.resume()
           stream.on('error', fail)
           stream.on('data', b => {
+            if (finished) return
             if ((size += b.length) > 49*MAX) return fail()
             parts.push(b)
           })
           stream.on('close', code => {
+            if (finished) return
+            finished = true
             clearTimeout(timer)
             if (code !== 0 || this.closed) return reject(Error('机器人未提供 2026 款模型'))
             resolve(Buffer.concat(parts))

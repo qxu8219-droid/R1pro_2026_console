@@ -83,3 +83,19 @@ test('Model parser checks names, lengths, truncation and trailing bytes',()=>{
   assert.equal(parseModel(data('base_link.STL',84)).meshes['base_link.STL'].length,84)
   for(const b of [Buffer.alloc(0),data('../base.STL',84),data('base.STL',100),data('base.STL',-1),data('base.STL',83)]) assert.throws(()=>parseModel(b))
 })
+test('Bounded distance and Cartesian commands only allow explicit axes, steps and speeds',()=>{
+  const step={op:'step',dir:'forward',speed:.03,mm:10,stamp:200}
+  const ee={op:'ee',axis:'y',mm:-5,arm:'right',stamp:201}
+  for(const c of [step, {...step,mm:300,dir:'right'},ee,{...ee,mm:20,axis:'z',arm:'left'}])
+    assert.equal(validateCommand(c),true)
+  for(const c of [{...step,mm:0},{...step,mm:301},{...step,mm:10.5},{...step,dir:'turn_left'},
+    {...step,speed:.4},{...step,dir:'stop'},{...ee,mm:0},{...ee,mm:-21},{...ee,mm:'3'},
+    {...ee,axis:'roll'},{...ee,arm:'both'},{...ee,stamp:null}])assert.equal(validateCommand(c),false)
+})
+test('Robot-side source includes the motion planners without local imports',()=>{
+  const code=commandFor('guard')
+  const src=Buffer.from(code.match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1], 'base64').toString()
+  assert.match(src,/class ArmKinematics:/)
+  assert.match(src,/class DistanceStep:/)
+  assert.ok(Buffer.byteLength(code)<120*1024)
+})

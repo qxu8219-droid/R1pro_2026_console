@@ -42,7 +42,7 @@ def _ros_grip(message):
 
 def _ros_pose(message):
     p = message.pose.position
-    return {"pos": _ros_numbers([p.x, p.y, p.z], 3)}
+    return {"pos": _ros_numbers([p.x, p.y, p.z], 3), "frame": message.header.frame_id}
 
 
 def _ros_chassis(message):
