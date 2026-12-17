@@ -5,7 +5,10 @@ const {loadRobotConfig} = require('./config.cjs')
 let win, session, robot
 
 function disconnect(reason) { session?.close(reason) }
-function stop() { session?.write({op:'stop'}) }
+function stop(message) {
+  if (!session?.enabled && !session?.arming) return
+  if (session.write({op:'stop'})) send({type:'event', level:'warn', code:'native_stop', message})
+}
 function createWindow() {
   win = new BrowserWindow({
     title:'R1 Console', width:1450, height:925, minWidth:1050, minHeight:710,
@@ -17,15 +20,15 @@ function createWindow() {
   wc.setWindowOpenHandler(() => ({action:'deny'}))
   wc.on('will-navigate', event => event.preventDefault())
   wc.session.setPermissionRequestHandler((_wc, _permission, respond) => respond(false))
-  wc.on('render-process-gone', () => disconnect())
+  wc.on('render-process-gone', () => disconnect('界面进程退出'))
   wc.on('unresponsive', () => disconnect('界面无响应，已断开'))
   wc.on('did-start-loading', () => disconnect())
   wc.on('before-input-event', (_, event) => {
-    if (event.type === 'keyDown' && event.key === 'Escape') stop()
+    if (event.type === 'keyDown' && event.key === 'Escape') stop('按下 Esc')
   })
-  win.on('blur', stop)
-  win.on('hide', stop)
-  win.on('minimize', stop)
+  win.on('blur', () => stop('窗口失焦'))
+  win.on('hide', () => stop('窗口已隐藏'))
+  win.on('minimize', () => stop('窗口已最小化'))
   win.on('close', () => disconnect())
   win.once('ready-to-show', () => win.show())
   win.loadFile(path.join(__dirname, '../dist/index.html'))
@@ -59,7 +62,7 @@ app.whenReady().then(() => {
   robot = loadRobotConfig(app.getPath('userData'), app.isPackaged ? null : app.getAppPath())
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null)
   powerMonitor.on('suspend', () => disconnect('电脑休眠，会话已关闭'))
-  powerMonitor.on('lock-screen', stop)
+  powerMonitor.on('lock-screen', () => stop('系统锁屏'))
   createWindow()
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow() })
 })

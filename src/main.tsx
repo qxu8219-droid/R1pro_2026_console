@@ -22,7 +22,9 @@ function App(){
   const [side,setSide]=useState<Side>('left')
   const [showJoints,setShowJoints]=useState(true)
   const [distance,setDistance]=useState(false)
-  const waiting=useRef(false)
+  const waiting=useRef<Command['op']|null>(null)
+  const awaitingReadOnly=useRef(false)
+  const faultReported=useRef(false)
   const [loading,setLoading]=useState(false)
   const [speed,setSpeed]=useState(.03)
   const [dir,setDir]=useState<Direction>('stop')
@@ -30,6 +32,8 @@ function App(){
   const [pending,setPending]=useState(false)
   const [entries,setEntries]=useState<Entry[]>([])
   const [toast,setToast]=useState('')
+  const [cause,setCause]=useState('')
+  const [brakeWarning,setBrakeWarning]=useState('')
   const latest=useRef<Status|null>(null), demo=useRef(false), armed=useRef(false), requested=useRef(false)
   const held=useRef({id:'',dir:'stop' as Direction})
   const rate=useRef(.03)
@@ -47,10 +51,33 @@ function App(){
     if(level!=='info')setToast(message)
   },[])
   const report=useCallback((txt:string)=>log(txt,'error'),[log])
+  const clearNotice=useCallback(()=>{
+    faultReported.current=false
+    setToast('')
+    setCause('')
+    setBrakeWarning('')
+  },[])
+  const clearWaiting=useCallback(()=>{
+    waiting.current=null
+    clearTimeout(busyTimer.current)
+    setBusy(false)
+  },[])
+  const suspend=useCallback(()=>{
+    awaitingReadOnly.current=true
+    setDialog(null)
+    // Keep the loaded model, but invalidate all measurements and controls.
+    setStatus(prev=>prev&&{...prev,enabled:false,torso:null,reason:'等待机器人确认只读状态，请现场确认停车。',
+      data:{...prev.data,ros:{online:false,control_ready:false,feedback_age_s:{}}}})
+  },[])
   const accept=useCallback((status:Status|null)=>{
+    // Queued enabled frames after a stop cannot restore the previous session.
+    if(status&&awaitingReadOnly.current&&(status.enabled||status.data.state.mode!=='disarmed'||
+      status.stamp<=(latest.current?.stamp??-1)))return
+    awaitingReadOnly.current=false
     lastUpdate.current=performance.now()
     latest.current=status
     if(status?.enabled && !requested.current && !armed.current){
+      suspend()
       if(!demo.current)window.robot?.command({op:'stop'})
       return
     }
@@ -59,18 +86,15 @@ function App(){
       setPending(false)
       clearTimeout(pendingTimer.current)
     }
+    if(armed.current&&!status?.enabled)requested.current=false
     armed.current=!!status?.enabled
-    if(!status?.enabled||motionBusy(status)){
-      waiting.current=false
-      clearTimeout(busyTimer.current)
-      setBusy(false)
-    }
+    if(!status?.enabled||motionBusy(status))clearWaiting()
     if(!status?.enabled){
       held.current={id:'',dir:'stop'}
       setDir('stop')
     }
     setStatus(status)
-  },[log])
+  },[clearWaiting,log,suspend])
   const send=useCallback((c:Command)=>{
     if(demo.current){
       if(latest.current)accept(simulate(latest.current,c))
@@ -78,24 +102,26 @@ function App(){
       window.robot?.command({...c,stamp:latest.current?.stamp})
     }
   },[accept])
-  const stop=useCallback(()=>{
+  const stop=useCallback((reason='操作员停止',sentByDesktop=false)=>{
     held.current={id:'',dir:'stop'}
     setDir('stop')
-    waiting.current=false
-    clearTimeout(busyTimer.current)
-    setBusy(false)
+    clearWaiting()
     const active=armed.current||requested.current
     requested.current=false
     armed.current=false
     setPending(false)
     clearTimeout(pendingTimer.current)
     if(active){
-      send({op:'stop'})
-      log('已请求停止并释放本机控制')
+      if(!demo.current){
+        suspend()
+        setCause(reason)
+      }
+      if(!sentByDesktop)send({op:'stop'})
+      log(reason+'，已请求停控并释放本机控制')
     }
-  },[log,send])
+  },[clearWaiting,log,send,suspend])
   const go=useCallback((next:number)=>{
-    if(next!==0)stop()
+    if(next!==0)stop('离开操控台')
     setPage(next)
   },[stop])
   const pulse=useCallback(()=>{
@@ -104,11 +130,12 @@ function App(){
   },[send])
   const press=useCallback((d:Direction,id:string)=>{
     if(!armed.current||!requested.current||held.current.id||waiting.current||motionBusy(latest.current)||distance||page!==0||tool!=='底盘'||dialog)return
+    clearNotice()
     held.current={id,dir:d}
     setDir(d)
     pulse()
     log(directionNames[d]+' · '+(d.startsWith('turn')?angular[speedLevels.indexOf(rate.current)]+' rad/s':rate.current+' m/s'))
-  },[dialog,distance,page,pulse,tool,log])
+  },[clearNotice,dialog,distance,page,pulse,tool,log])
   const release=useCallback((id:string)=>{
     if(held.current.id!==id)return
     held.current={id:'',dir:'stop'}
@@ -121,43 +148,70 @@ function App(){
     window.robot?.defaults().then(config=>{
       if(config){setHost(config.host);setUsername(config.username)}
     }).catch(()=>report('读取设备配置失败'))
+    function checkFeedback(){
+      if(demo.current||!latest.current||awaitingReadOnly.current||performance.now()-lastUpdate.current<=550)return
+      // A stalled renderer must stop issuing commands, but only the main
+      // process can judge the SSH channel's own 1500 ms telemetry deadline.
+      const message='界面超过 550 ms 未收到状态反馈，请现场确认停车'
+      if(armed.current||requested.current)stop(message)
+      else suspend()
+      if(!faultReported.current)setCause(message)
+      log(message,'warn')
+    }
     const remove=window.robot?.listen(msg=>{
       if(demo.current)return
       if(msg.type==='closed'){
+        clearTimeout(pendingTimer.current)
         accept(null);resetControls();setLink('offline');setPending(false);requested.current=false;setDialog(null)
-        log(msg.reason||'已断开连接',msg.reason?'error':'info')
+        const detail=msg.reason||'已断开连接'
+        if(msg.reason)setCause(prev=>prev?prev+' · '+detail:detail)
+        log(detail,msg.reason?'error':'info')
       }else if(msg.type==='status'){
+        checkFeedback()
         if(!latest.current)log('SSH 已就绪，正在订阅 ROS 2 反馈')
         if(!latest.current?.data.ros.online && msg.data.ros.online)log('已收到本体反馈，当前为只读模式')
         setLink('online')
         accept(msg)
       }else{
-        if(msg.level==='error'){setPending(false);stop()}
+        if(msg.level==='warn'&&msg.code==='plan_rejected'&&waiting.current==='ee'){
+          // Only a definitive "never started" response releases this wait.
+          clearWaiting()
+          setCause(msg.message)
+        }else if(msg.level==='warn'&&msg.code==='native_stop'){
+          stop(msg.message,true)
+          return
+        }else if(msg.level==='warn'&&msg.code==='stop_unconfirmed'){
+          // Preserve the hardware warning alongside the guard's original fault.
+          stop('停控结果待现场确认',true)
+          setBrakeWarning(msg.message)
+        }else if(msg.level==='error'){
+          stop(msg.message)
+          if(!faultReported.current)setCause(msg.message)
+          faultReported.current=true
+        }
         log(msg.message,msg.level)
       }
     })
-    const hidden=()=>{if(document.hidden)stop()}
-    window.addEventListener('blur',stop)
+    const hidden=()=>{if(document.hidden)stop('页面已隐藏')}
+    const blur=()=>stop('窗口失焦')
+    const leave=()=>stop('页面已关闭')
+    window.addEventListener('blur',blur)
     document.addEventListener('visibilitychange',hidden)
-    window.addEventListener('pagehide',stop)
+    window.addEventListener('pagehide',leave)
     const timer=setInterval(()=>{
-      if(!demo.current&&latest.current&&performance.now()-lastUpdate.current>550){
-        stop()
-        window.robot?.disconnect()
-        accept(null)
-        log('反馈已中断，正在关闭会话，请现场确认停车','error')
-      }else if(armed.current)pulse()
+      checkFeedback()
+      if(armed.current)pulse()
     },80)
     return ()=>{
       clearInterval(timer);remove?.()
-      window.removeEventListener('blur',stop)
+      window.removeEventListener('blur',blur)
       document.removeEventListener('visibilitychange',hidden)
-      window.removeEventListener('pagehide',stop)
+      window.removeEventListener('pagehide',leave)
     }
-  },[accept,pulse,stop,log,report,resetControls])
+  },[accept,pulse,stop,log,report,resetControls,clearWaiting,suspend])
   useEffect(()=>{
     function keydown(e:KeyboardEvent){
-      if(e.key==='Escape'){stop();return}
+      if(e.key==='Escape'){stop('按下 Esc');return}
       if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target instanceof HTMLButtonElement){e.preventDefault();return}
       if(dialog||e.repeat||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||e.target instanceof HTMLInputElement)return
       const key=e.key.toLowerCase()
@@ -177,20 +231,20 @@ function App(){
     if(!window.robot){report('请在 R1 Console 桌面应用中连接真机');return}
     resetControls()
     setHost(opts.host);setUsername(opts.username);setLink('connecting')
-    setToast('')
-    log('正在通过 SSH 连接 '+opts.host)
+    clearNotice()
+    log('正在通过 SSH 连接机器人')
     window.robot.connect(opts)
   }
   function startDemo(){
     if(link!=='offline')return
     resetControls()
     demo.current=true
-    setLink('demo');setToast('')
+    setLink('demo');clearNotice()
     accept(simulated())
     log('已进入本地练习，所有操作仅影响模拟数据')
   }
   function disconnect(){
-    stop()
+    stop('主动断开连接')
     if(demo.current){
       accept(null)
       log('退出本地模拟')
@@ -200,10 +254,11 @@ function App(){
     resetControls()
   }
   function enable(){
-    if(!canEnable||page!==0)return
+    if(!canEnable||page!==0||awaitingReadOnly.current)return
+    clearNotice()
     setDialog(null)
     setPending(true);requested.current=true
-    pendingTimer.current=window.setTimeout(()=>{if(!armed.current&&requested.current){stop();log('使能未获确认，已取消请求','warn')}},1800)
+    pendingTimer.current=window.setTimeout(()=>{if(!armed.current&&requested.current)stop('使能未获确认，已取消请求')},1800)
     log('申请控制权')
     send({op:'arm'})
   }
@@ -212,12 +267,13 @@ function App(){
       page!==0||dialog||c.op==='pulse'||c.op==='arm'||c.op==='stop')return
     if(c.op!=='grip'&&!precisionReady(latest.current,c.op,c.op==='step'?side:c.arm))return
     if(!demo.current){
-      if(performance.now()-lastUpdate.current>=300){stop();report('反馈延迟，已取消动作');return}
-      waiting.current=true
+      if(performance.now()-lastUpdate.current>=300){stop('反馈延迟，已取消动作');return}
+      clearNotice()
+      waiting.current=c.op
       setBusy(true)
       clearTimeout(busyTimer.current)
       busyTimer.current=window.setTimeout(()=>{
-        if(waiting.current){stop();report('未收到运动确认，已请求停控')}
+        if(waiting.current)stop('未收到运动确认')
       },700)
     }
     send(c)
@@ -246,7 +302,7 @@ function App(){
         <span className={'indicator '+(practice?'warning':online?'good':'')}><i/>{practice?'模拟模式':online?(s?.data.ros.online?'真机在线':'等待反馈'):connecting?'连接中':'未连接'}</span>
         {link==='offline'?<button className="btn primary" onClick={()=>setDialog('login')}><PlugZap/>连接机器人</button>:
           <button className="btn" onClick={disconnect}>{connecting?<LoaderCircle className="spin"/>:practice?<Unplug/>:<Power/>}{practice?'退出模拟':connecting?'取消连接':'断开连接'}</button>}
-        <button title="仅停止本机控制，紧急情况请使用物理急停" disabled={!enabled&&!pending} className="btn danger" onClick={stop}><OctagonPause/>停止控制<kbd>Esc</kbd></button>
+        <button title="仅停止本机控制，紧急情况请使用物理急停" disabled={!enabled&&!pending} className="btn danger" onClick={()=>stop()}><OctagonPause/>停止控制<kbd>Esc</kbd></button>
       </div>
     </header>
     {practice&&<div className="demo-banner">模拟练习 · 仅演示操作与数值变化，不连接真机</div>}
@@ -258,7 +314,7 @@ function App(){
         <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable} busy={busy||motionBusy(s)}
           side={side} onSide={selectSide} distance={distance} onDistance={setDistance}
           onSpeed={v=>{rate.current=v;setSpeed(v)}} onPress={press} onRelease={release} onEnable={()=>practice?enable():setDialog('arm')}
-          stop={stop} onStep={step} tool={tool} onTool={selectTool}/>
+          stop={()=>stop()} onStep={step} tool={tool} onTool={selectTool}/>
       </div>
       {page===1&&<Diagnostics s={s} demo={practice}/>}
       {page===2&&<Logs entries={entries}/>}
@@ -266,7 +322,11 @@ function App(){
     <footer><Terminal/><button className={'recent '+entries[0]?.level} onClick={()=>go(2)}><time>{entries[0]?.time}</time><span>{entries[0]?.message}</span><ChevronRight/></button>
       <span className="push">ROS 2 Humble</span><i/>SDK {s?.sdk||'—'}<i/>R1 Console v{version}
     </footer>
-    {toast&&<div role="alert" className="toast">{toast}<button className="icon-btn" onClick={()=>setToast('')} aria-label="关闭通知"><X/></button></div>}
+    {(cause||brakeWarning||toast)&&<div role="alert" className={'toast'+(cause||brakeWarning?' control-notice':'')}>
+      <div>{(cause||brakeWarning)&&<strong>{!online?'SSH 未连接或已断开':enabled?'SSH 在线 · 保持使能':
+        awaitingReadOnly.current?'SSH 会话保留 · 等待停控确认':'SSH 在线 · 当前只读'}</strong>}
+        {cause||(!brakeWarning&&toast)}{brakeWarning&&<strong>{brakeWarning}</strong>}</div>
+      <button className="icon-btn" onClick={clearNotice} aria-label="关闭通知"><X/></button></div>}
     {dialog==='login'&&<ConnectDialog host={host} username={username} close={()=>setDialog(null)} login={login}/>}
     {dialog==='arm'&&<ArmDialog close={()=>setDialog(null)} allowed={canEnable} host={host} confirm={enable}/>}
   </div>

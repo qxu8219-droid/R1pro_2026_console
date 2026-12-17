@@ -47,7 +47,13 @@ function mockRobot(status) {
   window.fixture = {
     start(){send();timer=setInterval(send,90)},
     pause(){clearInterval(timer)},
-    end(){clearInterval(timer);accept({type:'closed',reason:''})},
+    end(reason=''){clearInterval(timer);accept({type:'closed',reason})},
+    arm(enabled){
+      status.enabled=enabled
+      status.data.state.mode=enabled?'armed':'disarmed'
+      send()
+    },
+    notice(level,message,code){accept({type:'event',level,message,code})},
     load(i){requests[i]({urdf,meshes:{'test.STL':vertices}})},
     fail(i){requests[i]({urdf:'<robot/>',meshes:{}})},
     requests,commands,status,send,
@@ -146,8 +152,83 @@ async function main(){
     await badge('外观示意')
     assert.ok(Math.abs(idle-await silhouette())<idle*.02,'disconnect must restore the offline model')
     assert.deepEqual(await page.evaluate(()=>window.fixture.commands),[])
+    // The fake preload intercepts every command. This window cannot access SSH.
+    const arm=async()=>{
+      await click('申请控制并使能')
+      await page.locator('dialog input').check()
+      await click('确认并使能')
+      await page.evaluate(()=>window.fixture.arm(true))
+      await page.getByText('已使能',{exact:true}).waitFor()
+    }
+    const calls=op=>page.evaluate(op=>window.fixture.commands.filter(c=>c.op===op).length,op)
+    const reason=()=>page.getByRole('alert').innerText()
+    await page.evaluate(()=>window.fixture.start())
+    await waitRequest(4)
+    await page.evaluate(()=>window.fixture.fail(3))
+    await page.getByText('重试加载模型').waitFor()
+    await arm()
+    await click('末端')
+    await click('上')
+    await page.evaluate(()=>window.fixture.notice('warn','末端请求未执行：目标不可达','plan_rejected'))
+    const beforePulse=await calls('pulse')
+    await page.waitForTimeout(800)
+    assert.ok(await calls('pulse')>beforePulse)
+    assert.equal(await calls('stop'),0)
+    assert.ok(await page.getByRole('button',{name:'上',exact:true}).isEnabled())
+    assert.match(await reason(),/目标不可达/)
+    await click('上')
+    assert.equal(await page.getByRole('alert').count(),0,'the next request clears the old rejection')
+    await page.evaluate(()=>{
+      window.fixture.notice('warn','未能确认零速和制动','stop_unconfirmed')
+      window.fixture.arm(false)
+      window.fixture.notice('error','末端实际位移偏离目标路径')
+      window.fixture.notice('error','指令过期，请重新操作')
+    })
+    await page.getByText('只读',{exact:true}).waitFor()
+    assert.match(await reason(),/末端实际位移偏离目标路径/)
+    assert.match(await reason(),/未能确认零速和制动/)
+    assert.equal(await calls('stop'),0)
+    assert.equal(await page.evaluate(()=>window.fixture.requests.length),4,'disarming must not retry a failed model')
+    await arm()
+    await page.evaluate(()=>window.fixture.pause())
+    await page.waitForTimeout(680)
+    assert.equal(await calls('stop'),1)
+    assert.match(await reason(),/反馈/)
+    assert.ok(await page.getByRole('button',{name:'申请控制并使能'}).isDisabled())
+    assert.equal(await page.getByText('未连接',{exact:true}).count(),0)
+    const afterStop=await calls('pulse')
+    await page.evaluate(()=>window.fixture.start()) // delayed enabled frames
+    await page.waitForTimeout(210)
+    assert.equal(await calls('pulse'),afterStop)
+    assert.equal(await calls('stop'),1)
+    await page.evaluate(()=>window.fixture.arm(false))
+    await arm()
+    await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+    await page.evaluate(()=>window.fixture.arm(false))
+    assert.match(await reason(),/失焦/)
+    assert.equal(await calls('stop'),2)
+    await arm()
+    await page.evaluate(()=>{
+      window.fixture.notice('warn','系统锁屏','native_stop')
+      window.dispatchEvent(new Event('blur'))
+      window.fixture.arm(false)
+    })
+    assert.equal(await calls('stop'),2,'the main process already stopped on lock')
+    assert.match(await reason(),/系统锁屏/)
+    await arm()
+    await click('上')
+    await page.evaluate(()=>window.fixture.notice('warn','普通提示'))
+    await page.waitForTimeout(800)
+    assert.equal(await calls('stop'),3,'warnings cannot dismiss the motion watchdog')
+    assert.match(await reason(),/未收到运动确认/)
+    await page.evaluate(()=>window.fixture.end('远端进程退出'))
+    await page.getByText('未连接',{exact:true}).waitFor()
+    assert.match(await reason(),/SSH.*断开/)
+    assert.match(await reason(),/未收到运动确认/)
+    await click('关闭通知')
+    assert.equal(await page.getByRole('alert').count(),0)
     assert.deepEqual(errors,[])
-    console.log('PASS · auto-load, busy, reconnect, retry, live pose, freeze, resume, camera and teardown')
+    console.log('PASS · model, camera, plan refusal, telemetry gap, focus stop, timeout and SSH teardown')
   } finally {
     await app.close()
     fs.rmSync(profile,{recursive:true,force:true})

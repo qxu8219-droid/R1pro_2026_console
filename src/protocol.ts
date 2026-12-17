@@ -37,7 +37,8 @@ export type Status = {
     grip:{active:boolean,until?:number}
   }
 }
-export type Notice = Status | {type:'closed',reason:string} | {type:'event',level:Level,message:string}
+export type Notice = Status | {type:'closed',reason:string} |
+  {type:'event',level:Level,message:string,code?:'plan_rejected'|'native_stop'|'stop_unconfirmed'}
 declare global {
   interface Window { robot?: {
     defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,

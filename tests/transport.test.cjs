@@ -28,6 +28,77 @@ test('Stale or future motion is discarded, stop is unconditional', () => {
   s.write({op:'stop'})
   assert.deepEqual(sent,[{op:'arm',stamp:550},{op:'stop'}])
 })
+test('Only a known unsent late EE request gets a nonfatal plan rejection',()=>{
+  const events=[],sent=[]
+  const s=new RobotSession(msg=>events.push(msg),()=>{})
+  s.stream={writable:true,write:b=>!!sent.push(JSON.parse(b))}
+  s.stamp=1500
+  s.enabled=true
+  const cmd={op:'ee',arm:'left',axis:'z',mm:5,stamp:1199}
+  s.write(cmd)
+  assert.equal(events[0]?.level,'warn')
+  assert.equal(events[0]?.code,'plan_rejected')
+  assert.equal(sent.length,0)
+  s.write({...cmd,stamp:1501})
+  s.write({op:'jog',arm:'left',joint:1,delta:1,stamp:1199})
+  assert.equal(events.filter(e=>e.code==='plan_rejected').length,1)
+  assert.equal(sent.length,0)
+})
+test('Window and renderer stops are idempotent and suspend queued movement until disarmed',()=>{
+  const {PassThrough}=require('node:stream')
+  const stream=new PassThrough(), sent=[], events=[]
+  stream.stderr=new PassThrough()
+  stream.write=b=>!!sent.push(JSON.parse(b))
+  const s=new RobotSession(msg=>events.push(msg),()=>{},fingerprint(Buffer.from('fake')))
+  s.client.connect=()=>{}
+  s.client.exec=(_cmd,cb)=>cb(null,stream)
+  s.start({host:'192.0.2.2',username:'test',password:'fake'})
+  s.client.emit('ready')
+  function status(stamp,enabled){
+    stream.emit('data',JSON.stringify({type:'status',stamp,enabled,data:{
+      feedback:{},ros:{},state:{mode:enabled?'armed':'disarmed'}
+    }})+'\n')
+  }
+  try {
+    status(10,true)
+    s.write({op:'stop'})
+    s.write({op:'stop'})
+    status(20,true)
+    s.write({op:'pulse',dir:'forward',speed:.03,stamp:20})
+    assert.deepEqual(sent,[{op:'stop'}])
+    s.write({op:'stop'}) // a new explicit stop must work after a later enabled frame
+    assert.deepEqual(sent.map(c=>c.op),['stop','stop'])
+    status(30,false)
+    s.write({op:'arm',stamp:30})
+    s.write({op:'stop'})
+    assert.deepEqual(sent.map(c=>c.op),['stop','stop','arm','stop'])
+    assert.equal(s.closed,false)
+  } finally {clearTimeout(s.timer)}
+})
+test('SSH status watchdog survives a brief UI gap but requires telemetry every 1500 ms',t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {PassThrough}=require('node:stream')
+  const stream=new PassThrough(), reasons=[]
+  stream.stderr=new PassThrough()
+  stream.end=()=>{}
+  const s=new RobotSession(()=>{},reason=>reasons.push(reason),fingerprint(Buffer.from('fake')))
+  s.client.connect=()=>{}
+  s.client.exec=(_cmd,cb)=>cb(null,stream)
+  s.start({host:'192.0.2.2',username:'test',password:'fake'})
+  s.client.emit('ready')
+  const event=m=>stream.emit('data',JSON.stringify(m)+'\n')
+  const data={feedback:{},ros:{},state:{mode:'disarmed'}}
+  event({type:'status',stamp:1,enabled:false,data})
+  t.mock.timers.tick(650)
+  assert.equal(s.closed,false)
+  event({type:'status',stamp:651,enabled:false,data})
+  t.mock.timers.tick(1499)
+  assert.equal(s.closed,false)
+  event({type:'event',level:'info',message:'ordinary message'})
+  t.mock.timers.tick(1)
+  assert.equal(s.closed,true)
+  assert.match(reasons[0],/反馈超时/)
+})
 test('Only the bundled SSH scripts run and each composed source compiles without ROS', () => {
   assert.throws(()=>commandFor('other'))
   for(const name of ['guard','camera','model']){

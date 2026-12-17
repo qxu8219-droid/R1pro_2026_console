@@ -201,7 +201,9 @@ export function Viewport({status,online,visible,report,onBusy}:{status:Status|nu
   const el=useRef<HTMLDivElement>(null)
   const studio=useRef<ReturnType<typeof sceneSetup>|null>(null)
   const connected=online&&!!status&&!status.data.dry_run
-  const canLoad=connected&&!failed&&(!status.enabled||model==='ready')
+  // Loading belongs to the SSH session. A control-state change must never
+  // retrigger a failed model download or hide a stop diagnosis.
+  const canLoad=connected&&!failed
   const sample=useMemo(()=>connected?measuredPose(status,performance.now()):null,[connected,status])
 
   // The scene and orbit camera live across tab/view switches. Neither a camera
@@ -214,7 +216,7 @@ export function Viewport({status,online,visible,report,onBusy}:{status:Status|nu
   },[])
   useLayoutEffect(()=>{
     const scene=studio.current
-    if(!canLoad||!scene)return
+    if(!canLoad||!scene||status?.enabled)return
     const controller=new AbortController()
     const {signal}=controller
     setModel('loading')

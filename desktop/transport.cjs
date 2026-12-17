@@ -65,6 +65,8 @@ class RobotSession {
     this.client = new Client()
     this.closed = false
     this.stamp = -1
+    this.stopStamp = null
+    this.arming = false
   }
   start({host, username, password}) {
     if (!validPin(this.trustedPin)) return this.close('请先配置有效的 robot.json 并重启应用')
@@ -95,6 +97,9 @@ class RobotSession {
                 if (!Number.isSafeInteger(msg.stamp) || !msg.data?.ros || !msg.data?.feedback) throw Error()
                 this.stamp = msg.stamp
                 this.enabled = msg.enabled
+                if (msg.enabled) this.arming = false
+                if (!msg.enabled && msg.data.state?.mode === 'disarmed' &&
+                    this.stopStamp !== null && msg.stamp > this.stopStamp) this.stopStamp = null
                 this.watch(1500)
               } else if (msg.type !== 'event') continue
               this.send(msg)
@@ -120,17 +125,39 @@ class RobotSession {
     this.timer = setTimeout(() => this.close('连接或状态反馈超时，已关闭会话'), ms)
   }
   write(cmd) {
-    if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return
-    if (cmd.op !== 'stop' && (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300)) return
-    if (cmd.op === 'arm' && this.modelBusy) return
-    if (!this.stream.write(JSON.stringify(cmd)+'\n')) this.close('遥控通道拥堵，已断开')
+    if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return false
+    if (cmd.op === 'stop') {
+      // Electron and the renderer can observe the same focus/keyboard event.
+      // Drop queued movement until the guard confirms release.
+      if (this.stopStamp === this.stamp) return false
+      this.stopStamp = this.stamp
+      this.arming = false
+    } else {
+      if (this.stopStamp !== null) return false
+      if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300) {
+        if (this.enabled && cmd.op === 'ee' && cmd.stamp < this.stamp-300) {
+          this.send({type:'event', level:'warn', code:'plan_rejected',
+            message:'末端请求未执行，所用反馈已过期，指令未发送'})
+        }
+        return false
+      }
+      if (cmd.op === 'arm') {
+        if (this.modelBusy) return false
+        this.arming = true
+      }
+    }
+    if (!this.stream.write(JSON.stringify(cmd)+'\n')) {
+      this.close('遥控通道拥堵，已断开')
+      return false
+    }
+    return true
   }
   close(reason) {
     if (this.closed) return
     this.stopCamera()
     this.closed = true
     clearTimeout(this.timer)
-    if (this.stream?.writable) this.stream.end('{"op":"stop"}\n')
+    if (this.stream?.writable) this.stream.end(this.stopStamp === this.stamp ? undefined : '{"op":"stop"}\n')
     this.done(reason)
     // Allow the guard to disarm on EOF before closing the whole transport.
     setTimeout(() => this.client.end(), this.stream ? 850 : 0)
