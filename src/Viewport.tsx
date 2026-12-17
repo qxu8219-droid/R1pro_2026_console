@@ -191,7 +191,7 @@ function CameraView({online}:{online:boolean}){
   </div>
 }
 
-export function Viewport({status,online,visible,report,onBusy}:{status:Status|null,online:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
+export function Viewport({status,online,visible,pending,report,onBusy}:{status:Status|null,online:boolean,pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
   const [view,setView]=useState<'model'|'camera'>('model')
   const [wide,setWide]=useState(false)
   const [failed,setFailed]=useState(false)
@@ -286,7 +286,7 @@ export function Viewport({status,online,visible,report,onBusy}:{status:Status|nu
           {model==='loading'?'正在加载实时模型':!active?'外观示意':sync==='live'?'关节同步':
             sync==='frozen'?'姿态已冻结':'外观示意 · 等待关节反馈'}
         </span>
-        {connected&&model==='error'&&<button disabled={status.enabled} onClick={()=>retry(i=>i+1)}>重试加载模型</button>}
+        {connected&&model==='error'&&<button disabled={status.enabled||pending||status.data.state.mode!=='disarmed'} onClick={()=>retry(i=>i+1)}>重试加载模型</button>}
       </div>
       {failed&&<div className="camera-empty">无法显示 3D，请检查 WebGL 支持</div>}
       <div className="viewport-tools">

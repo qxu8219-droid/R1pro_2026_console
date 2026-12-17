@@ -66,7 +66,7 @@ function App(){
     awaitingReadOnly.current=true
     setDialog(null)
     // Keep the loaded model, but invalidate all measurements and controls.
-    setStatus(prev=>prev&&{...prev,enabled:false,torso:null,reason:'等待机器人确认只读状态，请现场确认停车。',
+    setStatus(prev=>prev&&{...prev,enabled:false,torso:null,mode:null,hdas:null,reason:'等待机器人确认只读状态，请现场确认停车。',
       data:{...prev.data,ros:{online:false,control_ready:false,feedback_age_s:{}}}})
   },[])
   const accept=useCallback((status:Status|null)=>{
@@ -310,7 +310,7 @@ function App(){
       <div hidden={page!==0} className="workspace">
         <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(1)}
           group={group} selectGroup={setGroup} showJoints={showJoints} onShowJoints={setShowJoints}/>
-        <Viewport status={s} online={online} visible={page===0} report={report} onBusy={setLoading}/>
+        <Viewport status={s} online={online} pending={pending||awaitingReadOnly.current} visible={page===0} report={report} onBusy={setLoading}/>
         <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable} busy={busy||motionBusy(s)}
           side={side} onSide={selectSide} distance={distance} onDistance={setDistance}
           onSpeed={v=>{rate.current=v;setSpeed(v)}} onPress={press} onRelease={release} onEnable={()=>practice?enable():setDialog('arm')}

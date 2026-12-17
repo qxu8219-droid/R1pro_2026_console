@@ -190,8 +190,17 @@ async function main(){
     assert.equal(await calls('stop'),0)
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),4,'disarming must not retry a failed model')
     await arm()
-    await page.evaluate(()=>window.fixture.pause())
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.ee_step={active:true,status:'running',axis:'z',mm:3,arm:'left',progress:.3}
+      f.send()
+      f.pause()
+    })
+    await page.locator('.motion-progress').waitFor()
     await page.waitForTimeout(680)
+    assert.equal(await page.locator('.motion-progress').count(),0)
+    assert.equal(await page.locator('.system-end strong').textContent(),'—')
+    await page.evaluate(()=>{window.fixture.status.data.ee_step={active:false,status:'idle',progress:0}})
     assert.equal(await calls('stop'),1)
     assert.match(await reason(),/反馈/)
     assert.ok(await page.getByRole('button',{name:'申请控制并使能'}).isDisabled())

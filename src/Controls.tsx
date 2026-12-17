@@ -28,7 +28,7 @@ function Millimetres({label,value,change,min,max,disabled}:{
   </label>
 }
 function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'side'> & {s:Status|null}){
-  if(!s)return null
+  if(!s?.enabled)return null
   const {step,arm_jog:jog,ee_step:ee}=s.data
   const current=tool==='底盘'&&distance?step:tool==='机械臂'&&side===jog.arm?jog:
     tool==='末端'&&side===ee.arm?ee:null

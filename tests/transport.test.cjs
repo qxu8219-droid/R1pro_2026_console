@@ -170,3 +170,26 @@ test('Robot-side source includes the motion planners without local imports',()=>
   assert.match(src,/class DistanceStep:/)
   assert.ok(Buffer.byteLength(code)<120*1024)
 })
+
+test('Closing with control still active or unconfirmed preserves reason and warns of unconfirmed stop',t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  for(const [fields, warn] of [[{enabled:true},true],[{arming:true},true],[{stopStamp:14},true],[{},false]]){
+    const reasons=[]
+    const s=Object.assign(new RobotSession(()=>{},m=>reasons.push(m)),fields)
+    s.close('反馈通道中断')
+    assert.equal(reasons.length,1)
+    assert.match(reasons[0],/反馈通道中断/)
+    assert.equal(reasons[0].includes('停控未确认'),warn)
+  }
+})
+
+test('Do not start a model download during the arming handshake',async()=>{
+  let called=false
+  const s=new RobotSession(()=>{},()=>{})
+  s.stamp=90
+  s.stream={writable:true,write:()=>true}
+  s.client.exec=(_,cb)=>{called=true;cb(new Error('unexpected download'))}
+  assert.ok(s.write({op:'arm',stamp:90}))
+  await assert.rejects(s.model(),/只读状态/)
+  assert.equal(called,false)
+})

@@ -158,12 +158,15 @@ class RobotSession {
     this.closed = true
     clearTimeout(this.timer)
     if (this.stream?.writable) this.stream.end(this.stopStamp === this.stamp ? undefined : '{"op":"stop"}\n')
+    if (this.enabled || this.arming || this.stopStamp !== null) {
+      reason = (reason || 'SSH 已断开') + ' · 停控未确认，请立即现场确认停车'
+    }
     this.done(reason)
     // Allow the guard to disarm on EOF before closing the whole transport.
     setTimeout(() => this.client.end(), this.stream ? 850 : 0)
   }
   async model() {
-    if (!this.stream || this.closed || this.enabled || this.modelBusy) throw Error('请在只读状态下加载模型')
+    if (!this.stream || this.closed || this.enabled || this.arming || this.stopStamp !== null || this.modelBusy) throw Error('请在只读状态下加载模型')
     this.modelBusy = true
     try {
       const bytes = await new Promise((resolve, reject) => {
