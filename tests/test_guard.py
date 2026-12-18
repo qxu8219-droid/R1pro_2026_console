@@ -45,6 +45,8 @@ class FakeROS:
 
     def advance(self, seconds):
         self.now += seconds
+        if getattr(self, "chassis_clock", False):
+            self.fb["chassis"]["stamp_s"] = self.now - .02
         for key in self.frames:
             if key in self.frozen:
                 self.ros["feedback_age_s"][key] += seconds
@@ -284,7 +286,25 @@ class GuardTests(unittest.TestCase):
         self.guard.tick()
         self.assert_released()
 
-    def test_heartbeat_watchdog_independent_of_status_reporting(self):
+    def assert_paused(self):
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(self.b.opened)
+        self.assertIsNotNone(self.guard.lock)
+        state = next(m for m in reversed(self.out) if m["type"]=="status")
+        self.assertTrue(state["enabled"])
+        self.assertTrue(state["data"]["state"]["control_paused"])
+        self.assertTrue(state["data"]["state"]["brake_requested"])
+        self.assertEqual([m for m in self.b.sent if m[0]=="drive"][-1], ("drive",0.,0.,0.))
+        self.assertEqual([m for m in self.b.sent if m[0]=="brake"][-1], ("brake", True))
+        self.lock.return_value.close.assert_not_called()
+        return state["stamp"]
+
+    def use_chassis_clock(self):
+        self.b.chassis_clock = True
+        self.b.fb["chassis"]["stamp_s"] = self.b.now - .02
+
+    def test_heartbeat_expiry_requests_zero_and_braking_but_keeps_session(self):
+        self.use_chassis_clock()
         self.arm()
         for _ in range(17):
             self.b.advance(0.02)
@@ -292,7 +312,257 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.enabled)
         self.b.advance(0.02)
         self.guard.tick()
+        self.assert_paused()
+
+    def test_175_ms_gap_is_classified_as_expired_status_without_disarming(self):
+        self.use_chassis_clock()
+        self.arm()
+        old = self.guard.serial
+        for _ in range(11):
+            self.b.advance(.025)
+            self.command("pulse", stamp=old, dir="stop",speed=.03)
+        for _ in range(7):
+            self.b.advance(.02501)
+            self.guard.tick()
+        paused = self.assert_paused()
+        alert = [m for m in self.out if m.get("level")=="warn"]
+        self.assertEqual(len(alert),1)
+        self.assertIn("175 ms",alert[0]["message"])
+        self.assertIn("450 ms",alert[0]["message"])
+        first = len(self.b.sent)
+        for _ in range(14):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(self.out[-1]["data"]["state"]["control_paused"])
+        self.assertNotIn(("brake",False),self.b.sent[first:])
+        self.command("pulse", stamp=paused, dir="forward", speed=.06)
+        self.command("jog", stamp=paused, arm="left", joint=4, delta=1)
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertNotIn(("drive",.06,0,0),self.b.sent[first:])
+        self.pulse("left")
+        self.assertIn(("drive",0,.03,0),self.b.sent[first:])
+        self.assertIn(("brake",False),self.b.sent[first:])
+
+    def test_pause_requires_new_neutral_pulse_and_does_not_replay_press(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.pulse("forward")
+        self.command("pause")
+        self.assert_paused()
+        first = len(self.b.sent)
+        for i in range(100):
+            self.b.advance(.021)
+            self.command("park_ack")
+            if i%5==0:
+                self.command("pulse", dir="forward",speed=.03)
+        self.assert_paused()
+        stamp=self.guard.serial
+        self.b.advance(.021)
+        self.guard.tick([dict(op="pulse", stamp=stamp,dir="stop",speed=.03),
+                         dict(op="pulse", stamp=stamp,dir="forward",speed=.03)])
+        self.assertTrue(self.guard.enabled)
+        self.assertNotIn(("drive",.03,0,0),self.b.sent[first:])
+        self.assertNotIn(("brake",False),self.b.sent[first:])
+        self.command("stop")
+        self.assertFalse(self.guard.enabled)
+        self.assertFalse(self.b.opened)
+
+    def test_broken_return_path_does_not_leave_orphaned_control_lock(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("pause")
+        self.assert_paused()
+        for _ in range(85):
+            self.b.advance(.021)
+            self.guard.tick()
+            if not self.guard.enabled:
+                break
+        self.assertFalse(self.b.opened)
+        self.assertFalse(self.guard.enabled)
+        self.lock.return_value.close.assert_called_once()
+
+    def test_pause_latches_arm_hold_and_does_not_resume_the_job(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("jog",arm="right",joint=1,delta=1)
+        for _ in range(9):
+            self.pulse()
+        n=len(self.b.sent)
+        self.command("pause")
+        self.assert_paused()
+        for _ in range(24):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        holds=[m for m in self.b.sent[n:] if m[0]=="arm"]
+        self.assertGreaterEqual(len(holds),10)
+        self.assertTrue(all(m[3]==.08 and m[2]==holds[0][2] for m in holds))
+        self.assertNotIn("arm_jog",self.guard.completed)
+
+    def test_pause_does_not_mask_real_failure_or_manual_stop(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("pause")
+        self.assert_paused()
+        self.b.sample["epoch"]+=1
+        self.pulse()
+        self.assertFalse(self.guard.enabled)
+        self.assertFalse(self.b.opened)
+        self.assertEqual(self.out[-1]["level"],"error")
+
+    def test_historical_idle_pulse_cannot_shorten_a_fresh_heartbeat(self):
+        self.use_chassis_clock()
+        self.arm()
+        old = self.guard.serial
+        for _ in range(13):
+            self.pulse()
+        deadline = self.guard.pulse_deadline
+        self.command("pulse", stamp=old, dir="stop",speed=.03)
+        self.assertEqual(self.guard.pulse_deadline,deadline)
+        for _ in range(10):
+            self.b.advance(.02)
+            self.guard.tick()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
+
+    def test_expired_in_flight_pulse_disables_motion_but_preserves_ownership(self):
+        self.use_chassis_clock()
+        self.arm()
+        old = self.guard.serial
+        for _ in range(24):
+            self.pulse()
+        self.command("pulse", stamp=old,dir="forward",speed=.06)
+        self.assert_paused()
+        self.assertNotIn(("drive",.06,0,0),self.b.sent)
+
+    def test_pause_discards_gripper_and_suppresses_motion_from_old_stamp(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("grip",arm="left",delta=2)
+        self.pulse()
+        old=self.guard.serial
+        self.command("pause")
+        self.assert_paused()
+        checkpoint=len(self.b.sent)
+        for _ in range(13):
+            self.pulse()
+        self.command("grip",stamp=old,arm="left",delta=2)
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(any(m[0]=="grip" for m in self.b.sent[checkpoint:]))
+        self.assertNotIn(("brake",False),self.b.sent[checkpoint:])
+
+    def test_pause_during_last_ee_check_does_not_publish_next_target(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("ee",arm="left",axis="x",mm=5)
+        self.pulse()
+        for _ in range(17):
+            self.b.advance(.02)
+            self.guard.tick()
+        count=len(self.b.sent)
+        def slow_fk(*args):
+            self.b.advance(.002)
+            self.ik.tip_position.side_effect = None
+            self.ik.tip_position.return_value = [0.]*3
+            return [0.]*3
+        self.ik.tip_position.side_effect = slow_fk
+        self.b.advance(.009)
+        self.guard.next_output = self.b.now
+        self.guard.tick()
+        self.assert_paused()
+        self.assertFalse(any(m[0]=="arm" and m[3]==guard.JOG_SPEED for m in self.b.sent[count:]))
+
+    def test_pause_cancelled_ik_cannot_resume_even_after_new_pulses(self):
+        self.use_chassis_clock()
+        future = self.delayed_request()
+        self.command("pause")
+        self.assert_paused()
+        operation,*args=self.guard.executor.submit.call_args.args
+        future.set_result(operation(*args))
+        for _ in range(20):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.pending_ee)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_pause_same_batch_as_stop_always_releases(self):
+        self.arm()
+        self.guard.tick([dict(op="pause"),dict(op="stop")])
         self.assert_released()
+
+    def test_stop_during_park_never_reissues_completed_hold(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("jog",arm="left",joint=4,delta=1)
+        self.pulse()
+        self.command("pause")
+        for _ in range(25):
+            self.b.advance(.021)
+            self.command("park_ack")
+        self.assert_paused()
+        self.command("stop")
+        self.assertFalse(self.guard.enabled)
+        self.assertEqual(sum(m[0]=="arm" and m[3]==.08 for m in self.b.sent), 10)
+
+    def test_failed_first_park_hold_never_relocks_from_a_later_sample(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("jog",arm="left",joint=4,delta=1)
+        self.pulse()
+        original = self.b.snapshot
+        calls = 0
+        def faulty():
+            nonlocal calls
+            calls += 1
+            self.b.ros["feedback_age_s"]["arm_left"] = .13 if calls==2 else .02
+            return original()
+        with patch.object(self.b,"snapshot",faulty):
+            self.command("pause")
+        self.assertFalse(self.guard.enabled)
+        self.assertTrue(any(e.get("code")=="stop_unconfirmed" for e in self.out))
+        self.assertFalse(any(m[0]=="arm" and m[3]==.08 for m in self.b.sent))
+
+    def test_stale_gripper_cannot_unlock_park(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("grip",arm="left",delta=2)
+        self.pulse()
+        self.command("pause")
+        for _ in range(11):
+            self.b.ros["feedback_age_s"]["gripper_left"] += .021
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assertFalse(self.guard.enabled)
+
+    def test_pause_keeps_watching_for_slow_ee_overshoot(self):
+        self.use_chassis_clock()
+        job = self.approaching_ee_goal()
+        self.b.fb["arm_right"]["pos"] = job.last.copy()
+        self.b.fb["ee_right"]["pos"][2] = -.00554
+        self.command("pause")
+        self.assert_paused()
+        for i in range(1, 13):
+            self.b.fb["arm_right"]["pos"][3] += .00003
+            self.b.fb["arm_right"]["vel"][3] = .00003/.021
+            self.b.fb["ee_right"]["pos"][2] = -(5.54 + .02*i)/1000
+            self.pulse()
+            if not self.guard.enabled:
+                break
+            self.assertIsNotNone(self.guard.paused)
+        self.assertFalse(self.guard.enabled)
+        self.assertIn("越程",self.out[-1]["message"])
+
+    def test_pause_cancels_motion_even_if_a_fresh_press_arrives_in_same_batch(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.guard.tick([dict(op="pulse",stamp=self.guard.serial,dir="forward",speed=.06),
+                         dict(op="pause")])
+        self.assert_paused()
+        self.assertFalse(any(m[0]=="drive" and any(m[1:]) for m in self.b.sent))
 
     def test_frozen_control_loop_must_not_resume(self):
         self.arm()
@@ -580,6 +850,7 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_stale_status_cannot_extend_motion(self):
+        self.use_chassis_clock()
         self.arm()
         old = self.out[-1]["stamp"]
         for _ in range(21):
@@ -589,7 +860,7 @@ class GuardTests(unittest.TestCase):
         for _ in range(2):
             self.b.advance(0.02)
             self.guard.tick()
-        self.assert_released()
+        self.assert_paused()
 
     def test_gripper_increment_and_mutual_exclusion(self):
         self.arm()
@@ -1545,6 +1816,7 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.out[-1]["data"]["ee_step"]["active"])
 
     def test_plan_refusal_does_not_extend_the_watchdog_or_skip_control(self):
+        self.use_chassis_clock()
         self.arm()
         self.ik.solve.side_effect = IKPlanRejected("机械臂接近奇异位形")
         for _ in range(16):
@@ -1554,8 +1826,8 @@ class GuardTests(unittest.TestCase):
         self.assertGreater(len([m for m in self.b.sent if m[0] == "drive"]), 10)
         self.b.advance(.04)
         self.guard.tick()
-        self.assert_released()
-        self.assertIn("心跳", self.out[-1]["message"])
+        self.assert_paused()
+        self.assertTrue(any("心跳" in m.get("message","") for m in self.out))
 
     def test_protective_stops_override_plan_refusal(self):
         for fault in ("epoch", "motion", "stale", "subscriber", "overrun", "late_goal"):
@@ -1746,6 +2018,7 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any("开始末端位移" in m.get("message","") for m in self.out))
 
     def test_pending_plan_does_not_suspend_heartbeat_or_refresh_itself(self):
+        self.use_chassis_clock()
         self.arm()
         for _ in range(15):
             self.b.advance(.02)
@@ -1757,8 +2030,8 @@ class GuardTests(unittest.TestCase):
         for _ in range(3):
             self.b.advance(.02)
             self.guard.tick()
-        self.assert_released()
-        self.assertIn("心跳",self.out[-1]["message"])
+        self.assert_paused()
+        self.assertTrue(any("心跳" in m.get("message","") for m in self.out))
         self.assertTrue(pending.cancelled())
         self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
 
@@ -1989,12 +2262,13 @@ class GuardTests(unittest.TestCase):
         self.assertAlmostEqual(self.out[-1]["data"]["step"]["traveled_mm"], 40, delta=3)
 
     def test_lost_step_heartbeat_stops_all_motion(self):
+        self.use_chassis_clock()
         self.arm()
         self.command("step", dir="left", mm=40, speed=0.03)
         for _ in range(18):
             self.b.advance(0.02)
             self.guard.tick()
-        self.assert_released()
+        self.assert_paused()
         self.assertIsNone(self.guard.step)
 
     def coasting_step(self):

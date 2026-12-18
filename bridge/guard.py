@@ -14,7 +14,7 @@ import time
 
 if __package__:
     from .kinematics import ArmKinematics, IKPlanRejected
-    from .step import DistanceStep
+    from .step import DistanceStep, PauseBrake
 
 
 PERIOD = 0.02
@@ -22,6 +22,7 @@ EE_PREPARE_S = .200  # From a new idle request through its first stationary setp
 STATUS_PERIOD = 0.10
 MAX_STAMP_AGE = 0.45
 MAX_PULSE_AGE = 0.35
+LINK_TIMEOUT = 1.5  # No acknowledged status on the SSH return path.
 TURN_SPEED = {0.03: 0.1, 0.06: 0.2, 0.1: 0.3}
 DIRECTIONS = {
     "stop": (0, 0, 0), "forward": (1, 0, 0), "back": (-1, 0, 0),
@@ -42,6 +43,10 @@ JOG_JERK = 2.5    # rad/s³
 
 class Rejected(Exception):
     """Fail closed on invalid input, stale telemetry, or conflicting control."""
+
+
+class PauseRequired(Exception):
+    """Revoke motion immediately, retaining only the stationary session."""
 
 
 class PendingEE(NamedTuple):
@@ -487,13 +492,16 @@ class Jog:
                          ages["ee_" + self.side], ages["arm_" + self.side])
             end = clock()
             sample_delay = end - sample.get("captured_at", now)
-            if end >= deadline or sample_delay < 0 or oldest + sample_delay >= .10:
+            if sample_delay < 0 or oldest + sample_delay >= .10:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             if self.commanded and end - now > PERIOD:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             if not self.commanded:
                 if end >= self.expires:
                     raise Rejected("末端原始指令在首帧前已过期")
+            if end >= deadline:
+                raise PauseRequired("末端复核期间控制心跳已过期")
+            if not self.commanded:
                 if end >= self.requested + EE_PREPARE_S:
                     raise IKPlanRejected(prepare_timeout(end-self.requested))
                 if ref_error is not None:
@@ -572,6 +580,95 @@ class Jog:
         return True
 
 
+class ControlPause:
+    """Brake without queuing any future motion. A link ACK is not a deadman."""
+    def __init__(self, now, job):
+        self.started = now
+        self.link_deadline = now + LINK_TIMEOUT
+        self.last_ack = 0
+        self.neutral = False
+        self.job = job if job and job.commanded else None
+        self.holds = 0
+        self.hold_failed = False
+        self.baseline = self.frames = None
+        self.stable_frames = 0
+        self.still = False
+
+    def hold_once(self, bridge):
+        # A pause followed by release is one cancellation, not two. A failed
+        # hold must never be re-anchored from a later observation.
+        if self.job and not self.hold_failed and self.holds < 10:
+            self.hold_failed = True
+            if self.job.hold(bridge):
+                self.hold_failed = False
+                self.holds += 1
+        return not self.hold_failed
+
+    def check_rest(self, sample, now):
+        fb = sample["data"]["feedback"]
+        elapsed = now - self.started
+        joints = list(sample["torso"])
+        frames, grips = [], []
+        moving = False
+        distances = None
+        for side in LIMITS:
+            key = "arm_"+side
+            vel = fb[key].get("vel")
+            if not vector(vel, 7) or max(map(abs,vel)) > .40:
+                raise Rejected("暂停时机械臂速度反馈异常")
+            if sample["data"]["ros"]["feedback_age_s"]["gripper_"+side] >= .10:
+                raise Rejected("暂停时夹爪反馈过期")
+            moving |= max(map(abs,vel)) >= .05
+            joints.extend(fb[key]["pos"])
+            frames.append(sample["frames"][key])
+            grips.append(fb["gripper_"+side]["pos"])
+        if self.job:
+            job = self.job
+            if separation(job.torso, sample["torso"]) > .003:
+                raise Rejected("暂停时躯干姿态发生变化")
+            if job.axis_goal is not None:
+                point = ee_position(sample, job.side)
+                distances, _, _ = job.check_path(point, sample, now)
+                pair = sample["aligned"][job.side]
+                frames.extend((sample["frames"]["ee_"+job.side], job.last_pair))
+            pos = fb["arm_"+job.side]["pos"]
+            if job.hold_pose is not None:
+                err = job.tracking_error(job.hold_pose, pos)
+                if distances is not None:
+                    err = max(err, job.tracking_error(job.hold_pose, pair["pos"]))
+                if elapsed >= .20 and err > math.radians(.3):
+                    raise Rejected("暂停时关节偏离保持目标")
+            if self.baseline is not None:
+                moving |= job.joint_drift(pos)
+                if distances is not None:
+                    moving |= (job.joint_drift(pair["pos"]) or job.axial_drift(distances)
+                               or math.dist(point, job.rest_point) > .0005
+                               or math.dist(pair["point"], job.rest_point) > .0005)
+        if self.baseline is not None:
+            q, fingers = self.baseline
+            moving |= separation(joints,q) > .0015 or separation(grips,fingers) > .5
+        if moving:
+            if self.still or elapsed >= .60:
+                raise Rejected("暂停后上肢仍在运动，请现场确认")
+            self.baseline = None
+            return False
+        if self.baseline is None:
+            if self.job:
+                job.rest_joints = list(pos)
+                if distances is not None:
+                    job.rest_distances, job.rest_point = distances, point
+            self.baseline = (joints,grips)
+            self.since, self.frames, self.stable_frames = now,frames,0
+        elif all(new > old for new, old in zip(frames,self.frames)):
+            self.frames = frames
+            self.stable_frames += 1
+        self.still = (self.stable_frames >= 3 and now-self.since >= .16
+                      and (not self.job or elapsed >= .35))
+        if not self.still and elapsed >= .60:
+            raise Rejected("暂停后无法确认上肢停稳")
+        return self.still
+
+
 class Guard:
     def __init__(self, bridge, model, sdk, send=emit, clock=time.monotonic,
                  sleep=time.sleep, lock=acquire_lock, executor=None):
@@ -590,6 +687,8 @@ class Guard:
         self.stamps = {}
         self.serial = self.next_report = self.next_output = self.next_brake = 0
         self.pulse_deadline = self.last_pulse = self.arm_deadline = 0
+        self.pulse_basis = self.motion_floor = 0
+        self.paused = None
         self.velocity = ZERO
         self.brake_requested = False
         self.brake_monitor = None
@@ -597,14 +696,17 @@ class Guard:
         self.drive_stamp = 0
         self.epoch = None
 
-    def stop(self):
-        self.stamps.clear()
-        self.next_report = 0
+    def cancel_planning(self):
         self.pending_ee = None
         if self.ik_flight is not None:
             # A running calculation can finish, but can never publish or
             # attach itself to a new control session.
             self.ik_flight.cancel()
+
+    def stop(self):
+        self.stamps.clear()
+        self.next_report = 0
+        self.cancel_planning()
         if self.lock is None:
             return
         failed = False
@@ -612,7 +714,8 @@ class Guard:
             # Only publish after our session actually took control. Repeat for
             # ~200 ms to cover DDS delivery before destroying the publishers.
             if self.enabled:
-                holding = self.jog is not None and self.jog.commanded
+                job = self.paused.job if self.paused else self.jog
+                holding = job is not None and job.commanded
                 for _ in range(10):
                     for action in (lambda: self.bridge.drive(*ZERO), lambda: self.bridge.brake(True)):
                         try:
@@ -621,7 +724,7 @@ class Guard:
                             failed = True
                     if holding:
                         try:
-                            holding = self.jog.hold(self.bridge)
+                            holding = self.paused.hold_once(self.bridge) if self.paused else job.hold(self.bridge)
                         except Exception:
                             holding = False
                         if not holding:
@@ -629,6 +732,8 @@ class Guard:
                     self.sleep(PERIOD)
         finally:
             self.enabled = False
+            self.paused = None
+            self.motion_floor = 0
             self.jog = self.grip = self.step = self.epoch = None
             self.completed.clear()
             self.velocity = ZERO
@@ -653,8 +758,6 @@ class Guard:
             raise Rejected(reason)
         if self.epoch is not None and self.epoch != sample["epoch"]:
             raise Rejected(sample.get("epoch_reason") or "遥控模式、故障状态或控制权发生变化")
-        if self.enabled and now >= self.pulse_deadline:
-            raise Rejected(f"控制心跳已过期（距上次 {1000*(now-self.last_pulse):.0f} ms）")
         if self.lock is not None:
             self.check_joint_limits(sample)
         if (self.jog or self.grip or self.pending_ee) and not stationary(sample["data"]["feedback"]):
@@ -666,7 +769,7 @@ class Guard:
             side, start, torso, point, _, _ = self.pending_ee.basis
             self.check_arm(sample, side)
             self.check_stationary_origin(sample, side, start, torso, point)
-        if self.brake_requested and not self.step and not stationary(sample["data"]["feedback"]):
+        if self.brake_requested and not self.step and not self.paused and not stationary(sample["data"]["feedback"]):
             raise Rejected("已请求制动的底盘再次移动")
         if self.jog:
             self.check_arm(sample, self.jog.side)
@@ -674,6 +777,15 @@ class Guard:
                 raise Rejected("躯干姿态发生变化")
             if self.jog.axis_goal is not None:
                 ee_position(sample, self.jog.side)
+        if self.paused:
+            for side in LIMITS:
+                self.check_arm(sample, side)
+            if now >= self.paused.link_deadline:
+                raise Rejected("暂停期间通信链路未获确认，已释放控制权")
+        elif self.enabled and now >= self.pulse_deadline:
+            cause = "控制心跳中断" if now >= self.last_pulse + MAX_PULSE_AGE else "心跳引用的状态已过期"
+            raise PauseRequired(f"{cause} · 上次心跳距今 {1000*(now-self.last_pulse):.0f} ms，"
+                                f"引用状态距今 {1000*(now-self.pulse_basis):.0f} ms")
 
     @staticmethod
     def check_arm(sample, side):
@@ -697,7 +809,7 @@ class Guard:
         reason = self.block or readiness(sample, self.enabled)
         if mode == "arming":
             reason = "正在等待 ROS 控制接口"
-        state = dict(mode=mode, brake_engaged=None, brake_requested=self.brake_requested,
+        state = dict(mode=mode, control_paused=bool(self.paused), brake_engaged=None, brake_requested=self.brake_requested,
                      has_owner=bool(self.lock), is_owner=bool(self.lock))
         motions = {key: dict(active=False, status="idle", progress=0.)
                    for key in ("step", "arm_jog", "ee_step")}
@@ -857,9 +969,31 @@ class Guard:
         if op == "stop":
             self.stop()
             return
+        if op == "park_ack" and not self.paused:
+            return
         self.verify(sample, now)
         issued = self.stamps.get(stamp) if type(stamp) is int else None
+        if self.paused:
+            # In-flight motion is discarded. Only a newer response to a
+            # paused status may establish liveness, never a previous press.
+            pause = self.paused
+            if not issued or issued[1] != self.epoch or now-issued[0] >= MAX_STAMP_AGE:
+                return
+            if op == "park_ack" and stamp > pause.last_ack:
+                pause.last_ack = stamp
+                pause.link_deadline = now + LINK_TIMEOUT
+            if (op == "pulse" and cmd.get("dir") == "stop" and number(cmd.get("speed"))
+                    and cmd["speed"] in TURN_SPEED and issued[0] >= self.pulse_basis):
+                self.renew_motion(now, issued[0])
+                pause.neutral = True
+                pause.link_deadline = now + LINK_TIMEOUT
+            return
+        if self.enabled and self.motion_floor and type(stamp) is int and stamp <= self.motion_floor:
+            return
         if not issued or now - issued[0] >= MAX_STAMP_AGE or issued[1] != sample["epoch"]:
+            if (op == "pulse" and self.enabled and type(stamp) is int
+                    and 0 <= stamp <= now*1000 - MAX_STAMP_AGE*1000):
+                raise PauseRequired("收到过期心跳，未执行该方向")
             if type(stamp) is int and 0 <= stamp <= now * 1000:
                 raise Rejected(f"指令过期或状态已失效（反馈时间戳距今 {now*1000-stamp:.0f} ms）")
             raise Rejected("控制指令缺少有效的反馈时间戳")
@@ -887,8 +1021,8 @@ class Guard:
                 raise Rejected("不能同时执行手动移动和步进动作")
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
-            self.last_pulse = now
-            self.pulse_deadline = min(now + MAX_PULSE_AGE, issued[0] + MAX_STAMP_AGE)
+            if issued[0] >= self.pulse_basis:
+                self.renew_motion(now, issued[0])
             return
         fb = sample["data"]["feedback"]
         if self.velocity != ZERO or self.step or self.jog or self.grip or self.pending_ee or not stationary(fb):
@@ -920,6 +1054,54 @@ class Guard:
         else:
             raise Rejected("无效的控制指令")
 
+    def renew_motion(self, now, basis):
+        self.last_pulse, self.pulse_basis = now, basis
+        self.pulse_deadline = min(now + MAX_PULSE_AGE, basis + MAX_STAMP_AGE)
+
+    def pause_control(self, message):
+        sample = self.bridge.snapshot()
+        now = self.clock()
+        self.cancel_planning()
+        self.paused = ControlPause(now, self.jog)
+        self.velocity = ZERO
+        self.step = self.grip = self.jog = None
+        self.completed.clear()
+        self.stamps.clear()
+        self.brake_requested = True
+        if self.brake_monitor is None:
+            try:
+                self.brake_monitor = PauseBrake(sample, now)
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+        self.next_output = min(self.next_output, now)
+        self.control(sample)
+        self.report(sample, self.clock())
+        self.send(event("warn", message + "，已请求制动并保留控制权，旧动作不会恢复"))
+
+    def park(self, sample, now):
+        pause = self.paused
+        self.bridge.drive(*ZERO)
+        self.bridge.brake(True)
+        if self.last_drive_stop == math.inf:
+            self.last_drive_stop = self.clock()
+            self.stop_source = sample["data"]["feedback"]["chassis"].get("stamp_s")
+        if not pause.hold_once(self.bridge):
+            raise Rejected("暂停时无法发送可靠的关节保持目标")
+        try:
+            parked = self.brake_monitor.check_parked(sample, now)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+        still = pause.check_rest(sample, now)
+        if (parked and still and now-pause.started >= .20 and pause.neutral
+                and self.clock() < self.pulse_deadline and (not pause.job or pause.holds >= 10)):
+            # Clear the old and neutral stamp space before opening the next
+            # idle frame. Keep braking until an explicit new drive request.
+            self.braked_stamp = self.motion_floor = self.serial
+            self.stamps.clear()
+            self.paused = None
+            self.next_report = 0
+            self.send(event("info", "通信及停稳反馈已确认，等待新操作，底盘继续请求制动"))
+
     def control(self, sample):
         ready = self.bridge.ready()
         if self.exiting:
@@ -932,8 +1114,7 @@ class Guard:
             if not ready:
                 return
             self.enabled = True
-            self.last_pulse = now
-            self.pulse_deadline = now + MAX_PULSE_AGE
+            self.renew_motion(now, now)
             self.next_report = self.next_brake = 0
             self.next_output = now
         if not ready:
@@ -943,6 +1124,9 @@ class Guard:
         if now < self.next_output:
             return
         self.next_output = max(self.next_output + PERIOD, now + 0.5 * PERIOD)
+        if self.paused:
+            self.park(sample, now)
+            return
         velocity = self.velocity
         notice = None
         if self.brake_monitor:
@@ -1041,43 +1225,59 @@ class Guard:
                 self.bridge.grip(self.grip["side"], self.grip["target"])
                 self.grip["next"] = now + 0.1
 
+    def process(self, commands):
+        # A queued stop supersedes all motion and refusal handling.
+        if any(isinstance(c, dict) and c.get("op") == "stop" for c in commands):
+            commands = [{"op": "stop"}]
+        elif any(isinstance(c, dict) and c.get("op") == "pause" for c in commands):
+            if not self.enabled:
+                self.stop()
+            elif not self.paused:
+                raise PauseRequired("操控台暂离")
+            else:
+                self.paused.neutral = False
+                self.stamps.clear()
+                self.next_report = 0
+            commands = ()
+        sample = self.bridge.snapshot()
+        refusal = None
+        for cmd in commands:
+            if refusal is not None:
+                # Never queue a replacement motion. An independent idle
+                # heartbeat must still pass the usual lease/epoch checks.
+                if isinstance(cmd, dict) and cmd.get("op") == "pulse" and cmd.get("dir") == "stop":
+                    self.command(cmd, sample, self.clock())
+                continue
+            result = self.command(cmd, sample, self.clock())
+            if result is not None:
+                refusal = (cmd, *result)
+        if commands:
+            sample = self.bridge.snapshot()
+        if self.pending_ee:
+            request = self.pending_ee.request
+            result = self.poll_ee(sample)
+            if result is not None:
+                refusal = (request, *result)
+                sample = self.bridge.snapshot()
+        if refusal is not None:
+            request, message, basis = refusal
+            self.check_plan_start(sample, *basis)
+        if self.lock:
+            self.control(sample)
+        if self.clock() >= self.next_report:
+            self.report(sample, self.clock())
+        if refusal is not None:
+            label = "关节" if request["op"] == "jog" else "末端"
+            self.send(dict(type="event", level="warn", code="plan_rejected",
+                           op=request["op"], stamp=request["stamp"],
+                           message=f"{label}请求未执行 · {message}"))
+
     def tick(self, commands=()):
         try:
-            # A queued stop supersedes all motion and refusal handling.
-            if any(isinstance(c, dict) and c.get("op") == "stop" for c in commands):
-                commands = [{"op": "stop"}]
-            sample = self.bridge.snapshot()
-            refusal = None
-            for cmd in commands:
-                if refusal is not None:
-                    # Never queue a replacement motion. An independent idle
-                    # heartbeat must still pass the usual lease/epoch checks.
-                    if isinstance(cmd, dict) and cmd.get("op") == "pulse" and cmd.get("dir") == "stop":
-                        self.command(cmd, sample, self.clock())
-                    continue
-                result = self.command(cmd, sample, self.clock())
-                if result is not None:
-                    refusal = (cmd, *result)
-            if commands:
-                sample = self.bridge.snapshot()
-            if self.pending_ee:
-                request = self.pending_ee.request
-                result = self.poll_ee(sample)
-                if result is not None:
-                    refusal = (request, *result)
-                    sample = self.bridge.snapshot()
-            if refusal is not None:
-                request, message, basis = refusal
-                self.check_plan_start(sample, *basis)
-            if self.lock:
-                self.control(sample)
-            if self.clock() >= self.next_report:
-                self.report(sample, self.clock())
-            if refusal is not None:
-                label = "关节" if request["op"] == "jog" else "末端"
-                self.send(dict(type="event", level="warn", code="plan_rejected",
-                               op=request["op"], stamp=request["stamp"],
-                               message=f"{label}请求未执行 · {message}"))
+            try:
+                self.process(commands)
+            except PauseRequired as exc:
+                self.pause_control(str(exc))
         except Rejected as exc:
             releasing = self.lock is not None
             self.stop()
