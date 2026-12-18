@@ -1,3 +1,5 @@
+import metadata from '../package.json' with {type:'json'}
+
 export type Side = 'left' | 'right'
 export type Direction = 'forward'|'back'|'left'|'right'|'turn_left'|'turn_right'|'stop'
 export type Level = 'info'|'error'|'warn'
@@ -113,7 +115,7 @@ export function simulated():Status {
     [-1.8151467075,1.5533467075],[-3.0368467075,3.0368467075]]
   return {
     type:'status',stamp:0,sdk:'2.4.0',mode:5,hdas:0,torso:[0.73,-1.8,-1.08,0],enabled:false,reason:'',
-    data:{version:'1.0.0',dry_run:true,t:0,state:{mode:'disarmed',brake_engaged:true,has_owner:false,is_owner:false,armed_elapsed_s:null},
+    data:{version:metadata.version,dry_run:true,t:0,state:{mode:'disarmed',brake_engaged:true,has_owner:false,is_owner:false,armed_elapsed_s:null},
       ros:{online:true,control_ready:true,feedback_age_s:{torso:.005,...Object.fromEntries(Object.keys(feedbackNames).map((k,i)=>[k,0.005+i*.002]))}},
       feedback:{bms:{soc:78,voltage:51.8,current:6.5},faults:{active:[]},chassis:{vx:0,vy:0,wz:0},
         arm_left:{pos:[0.14,0.45,-0.3,-1.57,0.32,0,0.2]},arm_right:{pos:[-0.14,-0.45,0.3,-1.57,-0.32,0,-0.2]},
