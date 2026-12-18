@@ -782,8 +782,11 @@ class Guard:
                 self.brake_requested = False
                 self.next_brake = self.next_report = 0
             elif self.step or velocity != ZERO:
-                # Do not defer an unconfirmed movement until a later tick.
-                raise Rejected("制动后未收到新的底盘速度反馈")
+                # A duplicate observation cannot authorize brake release.
+                # Keep zero output while the existing source watchdog runs.
+                self.bridge.drive(*ZERO)
+                self.bridge.brake(True)
+                return
         if self.step:
             stopping = self.step.stopping
             try:
@@ -853,6 +856,9 @@ class Guard:
 
     def tick(self, commands=()):
         try:
+            # A queued stop supersedes all motion and refusal handling.
+            if any(isinstance(c, dict) and c.get("op") == "stop" for c in commands):
+                commands = [{"op": "stop"}]
             sample = self.bridge.snapshot()
             refusal = None
             for cmd in commands:
@@ -905,9 +911,6 @@ def run(guard):
                 if len(pending) > 1024 or len(lines) > 16:
                     raise ValueError("input overflow")
                 commands = [json.loads(line) for line in lines]
-                # A queued stop supersedes all motion commands in the batch.
-                if any(isinstance(c, dict) and c.get("op") == "stop" for c in commands):
-                    commands = [{"op": "stop"}]
             guard.tick(commands)
     finally:
         guard.stop()

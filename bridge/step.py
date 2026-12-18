@@ -75,7 +75,6 @@ class DistanceStep:
                     self._brake("底盘步进未在目标范围停稳", now)
                 elif not self.warning or now-self.braking_since >= .20:
                     self.done = True
-                    self.stopped_stamp = self.stamp
                     self.stopped_yaw = self.yaw
         if self.warning and not self.done and now - self.braking_since >= .6:
             raise ValueError(f"{self.warning}，无法确认底盘停稳")
@@ -112,11 +111,11 @@ class DistanceStep:
     def check_parked(self, sample, now):
         # Continue the same source clock and drift checks until an explicit
         # post-stop drive request is actually ready for publication.
-        _, _, velocity = self._observe(sample, now)
+        _, dt, velocity = self._observe(sample, now)
         if (max(map(abs, velocity)) >= .005 or abs(self.yaw-self.stopped_yaw) > .005
                 or math.dist(self.rest_position, (self.traveled_mm, self.cross_mm)) > .5):
             raise ValueError("已请求制动的底盘再次移动")
-        return self.stamp > self.stopped_stamp
+        return dt > 0
 
     def update(self, sample, now):
         if self.done:

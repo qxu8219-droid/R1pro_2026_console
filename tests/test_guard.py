@@ -577,6 +577,14 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
         self.assertNotIn(("drive", 0.1, 0, 0), self.b.sent)
 
+    def test_stop_supersedes_refusal_even_when_called_without_transport(self):
+        self.arm()
+        self.ik.solve.side_effect = IKPlanRejected("目标不可达")
+        self.guard.tick([dict(op="ee", stamp=self.guard.serial, arm="left", axis="x", mm=5),
+                         dict(op="stop")])
+        self.assert_released()
+        self.ik.solve.assert_not_called()
+
     def test_publication_failure_still_attempts_braking(self):
         self.arm()
         self.b.fail = "drive"
@@ -1649,6 +1657,18 @@ class GuardTests(unittest.TestCase):
             if not self.guard.enabled:
                 break
         self.assertFalse(self.guard.enabled)
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
+    def test_reused_sample_at_resume_keeps_brake_and_release_cancels_press(self):
+        n = self.parked_after_step()
+        self.b.fb["chassis"]["stamp_s"] = self.guard.brake_monitor.stamp
+        self.b.ros["feedback_age_s"]["chassis"] += .021
+        self.pulse("left")
+        self.assertTrue(self.guard.enabled)
+        self.assertNotIn(("drive", 0, .03, 0), self.b.sent[n:])
+        self.b.ros["feedback_age_s"]["chassis"] = .02
+        self.b.fb["chassis"].pop("stamp_s")
+        self.pulse()
         self.assertNotIn(("brake", False), self.b.sent[n:])
 
     def test_old_commands_in_batch_cannot_override_fresh_post_brake_press(self):
