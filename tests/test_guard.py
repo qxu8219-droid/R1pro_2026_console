@@ -29,12 +29,13 @@ class FakeROS:
         self.matched = True
         self.fail = None
         self.now = 100.0
+        self.chassis_clock = True
         self.fb = {
             "arm_left": {"pos": [0.0] * 7, "vel": [0.0] * 7},
             "arm_right": {"pos": [0.0] * 7, "vel": [0.0] * 7},
             "ee_left": {"pos": [0.0] * 3, "frame": "base_link"}, "ee_right": {"pos": [0.0] * 3, "frame": "base_link"},
             "gripper_left": {"pos": 50.0}, "gripper_right": {"pos": 99.0},
-            "chassis": {"vx": 0, "vy": 0, "wz": 0}, "faults": {"active": []}, "bms": {},
+            "chassis": {"vx": 0, "vy": 0, "wz": 0, "stamp_s": self.now-.02}, "faults": {"active": []}, "bms": {},
         }
         self.ros = {"online": True, "control_ready": True,
                     "feedback_age_s": dict.fromkeys([*self.fb, "torso"], 0.02)}
@@ -45,9 +46,11 @@ class FakeROS:
 
     def advance(self, seconds):
         self.now += seconds
-        if getattr(self, "chassis_clock", False):
+        if self.chassis_clock:
             self.fb["chassis"]["stamp_s"] = self.now - .02
         for key in self.frames:
+            if key == "chassis":
+                continue
             if key in self.frozen:
                 self.ros["feedback_age_s"][key] += seconds
             else:
@@ -55,6 +58,13 @@ class FakeROS:
 
     def snapshot(self):
         self.sample["captured_at"] = self.now
+        chassis = self.fb["chassis"]
+        history = self.sample.get("chassis_history", ())
+        frame = (chassis.get("stamp_s"), tuple(chassis[k] for k in ("vx", "vy", "wz")),
+                 self.now - self.ros["feedback_age_s"]["chassis"])
+        if not history or history[-1][1:] != frame:
+            self.frames["chassis"] = self.frames.get("chassis", 0) + 1
+            self.sample["chassis_history"] = (*history[-31:], (self.frames["chassis"], *frame))
         if not getattr(self, "fixed_reference", False):
             self.sample["arm_reference"] = {
                 side: dict(pos=self.fb["arm_"+side]["pos"].copy(), stamp=self.now, skew_ms=2., age=.005)
@@ -301,12 +311,7 @@ class GuardTests(unittest.TestCase):
         self.lock.return_value.close.assert_not_called()
         return state["stamp"]
 
-    def use_chassis_clock(self):
-        self.b.chassis_clock = True
-        self.b.fb["chassis"]["stamp_s"] = self.b.now - .02
-
     def test_heartbeat_expiry_requests_zero_and_braking_but_keeps_session(self):
-        self.use_chassis_clock()
         self.arm()
         for _ in range(17):
             self.b.advance(0.02)
@@ -317,7 +322,6 @@ class GuardTests(unittest.TestCase):
         self.assert_paused()
 
     def test_175_ms_gap_is_classified_as_expired_status_without_disarming(self):
-        self.use_chassis_clock()
         self.arm()
         old = self.guard.serial
         for _ in range(11):
@@ -348,7 +352,6 @@ class GuardTests(unittest.TestCase):
         self.assertIn(("brake",False),self.b.sent[first:])
 
     def test_pause_requires_new_neutral_pulse_and_does_not_replay_press(self):
-        self.use_chassis_clock()
         self.arm()
         self.pulse("forward")
         self.command("pause")
@@ -372,7 +375,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.b.opened)
 
     def test_integrated_pause_drift_keeps_braking_until_confirmed_zero_and_new_input(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("pause")
         for _ in range(15):
@@ -400,7 +402,6 @@ class GuardTests(unittest.TestCase):
         self.assertIn(("drive",0.,.03,0.), self.b.sent[first:])
 
     def test_drift_while_paused_never_releases_brake_or_masks_motion_fault(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("pause")
         start = len(self.b.sent)
@@ -422,7 +423,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(("brake", False), self.b.sent[start:])
 
     def test_broken_return_path_does_not_leave_orphaned_control_lock(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("pause")
         self.assert_paused()
@@ -436,7 +436,6 @@ class GuardTests(unittest.TestCase):
         self.lock.return_value.close.assert_called_once()
 
     def test_pause_latches_arm_hold_and_does_not_resume_the_job(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("jog",arm="right",joint=1,delta=1)
         for _ in range(9):
@@ -454,7 +453,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn("arm_jog",self.guard.completed)
 
     def test_pause_does_not_mask_real_failure_or_manual_stop(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("pause")
         self.assert_paused()
@@ -465,7 +463,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.out[-1]["level"],"error")
 
     def test_pause_while_chassis_is_coasting_keeps_brake_and_control(self):
-        self.use_chassis_clock()
         self.arm()
         self.b.fb["chassis"]["vx"] = .06
         self.command("pause")
@@ -488,7 +485,6 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.guard.paused)
 
     def test_pause_while_coasting_still_releases_on_stale_chassis_feedback(self):
-        self.use_chassis_clock()
         self.arm()
         self.b.fb["chassis"]["vx"] = .06
         self.command("pause")
@@ -499,7 +495,6 @@ class GuardTests(unittest.TestCase):
         self.assertIn("底盘速度反馈过期",self.out[-1]["message"])
 
     def test_pause_while_arm_is_moving_keeps_control_until_rest(self):
-        self.use_chassis_clock()
         self.arm()
         self.b.fb["arm_left"]["vel"][0] = .08
         self.command("pause")
@@ -519,7 +514,6 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.guard.paused)
 
     def test_pause_releases_if_arm_moves_again_after_rest(self):
-        self.use_chassis_clock()
         self.arm()
         self.b.fb["arm_left"]["vel"][0] = .08
         self.command("pause")
@@ -535,7 +529,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.out[-1]["message"],"暂停后上肢仍在运动，请现场确认")
 
     def test_historical_idle_pulse_cannot_shorten_a_fresh_heartbeat(self):
-        self.use_chassis_clock()
         self.arm()
         old = self.guard.serial
         for _ in range(13):
@@ -550,7 +543,6 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.guard.paused)
 
     def test_expired_in_flight_pulse_disables_motion_but_preserves_ownership(self):
-        self.use_chassis_clock()
         self.arm()
         old = self.guard.serial
         for _ in range(24):
@@ -560,7 +552,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(("drive",.06,0,0),self.b.sent)
 
     def test_pause_discards_gripper_and_suppresses_motion_from_old_stamp(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("grip",arm="left",delta=2)
         self.pulse()
@@ -577,7 +568,6 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(("brake",False),self.b.sent[checkpoint:])
 
     def test_pause_during_last_ee_check_does_not_publish_next_target(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("ee",arm="left",axis="x",mm=5)
         self.pulse()
@@ -598,7 +588,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0]=="arm" and m[3]==guard.JOG_SPEED for m in self.b.sent[count:]))
 
     def test_pause_cancelled_ik_cannot_resume_even_after_new_pulses(self):
-        self.use_chassis_clock()
         future = self.delayed_request()
         self.command("pause")
         self.assert_paused()
@@ -616,7 +605,6 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
 
     def test_stop_during_park_never_reissues_completed_hold(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("jog",arm="left",joint=4,delta=1)
         self.pulse()
@@ -630,7 +618,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(sum(m[0]=="arm" and m[3]==.08 for m in self.b.sent), 10)
 
     def test_failed_first_park_hold_never_relocks_from_a_later_sample(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("jog",arm="left",joint=4,delta=1)
         self.pulse()
@@ -648,7 +635,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0]=="arm" and m[3]==.08 for m in self.b.sent))
 
     def test_stale_gripper_cannot_unlock_park(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("grip",arm="left",delta=2)
         self.pulse()
@@ -661,7 +647,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.guard.enabled)
 
     def test_pause_keeps_watching_for_slow_ee_overshoot(self):
-        self.use_chassis_clock()
         job = self.approaching_ee_goal()
         self.b.fb["arm_right"]["pos"] = job.last.copy()
         self.b.fb["ee_right"]["pos"][2] = -.00554
@@ -679,7 +664,6 @@ class GuardTests(unittest.TestCase):
         self.assertIn("越程",self.out[-1]["message"])
 
     def test_pause_cancels_motion_even_if_a_fresh_press_arrives_in_same_batch(self):
-        self.use_chassis_clock()
         self.arm()
         self.guard.tick([dict(op="pulse",stamp=self.guard.serial,dir="forward",speed=.06),
                          dict(op="pause")])
@@ -978,7 +962,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_stale_status_cannot_extend_motion(self):
-        self.use_chassis_clock()
         self.arm()
         old = self.out[-1]["stamp"]
         for _ in range(21):
@@ -1960,7 +1943,6 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.out[-1]["data"]["ee_step"]["active"])
 
     def test_plan_refusal_does_not_extend_the_watchdog_or_skip_control(self):
-        self.use_chassis_clock()
         self.arm()
         self.ik.solve.side_effect = IKPlanRejected("机械臂接近奇异位形")
         for _ in range(16):
@@ -2162,7 +2144,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any("开始末端位移" in m.get("message","") for m in self.out))
 
     def test_pending_plan_does_not_suspend_heartbeat_or_refresh_itself(self):
-        self.use_chassis_clock()
         self.arm()
         for _ in range(15):
             self.b.advance(.02)
@@ -2225,6 +2206,7 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
 
     def test_repeated_chassis_source_after_stop_cannot_start_planning(self):
+        self.b.chassis_clock = False
         self.b.fb["chassis"]["stamp_s"] = 10.
         self.arm()
         self.pulse("forward")
@@ -2406,7 +2388,6 @@ class GuardTests(unittest.TestCase):
         self.assertAlmostEqual(self.out[-1]["data"]["step"]["traveled_mm"], 40, delta=3)
 
     def test_lost_step_heartbeat_stops_all_motion(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("step", dir="left", mm=40, speed=0.03)
         for _ in range(18):
@@ -2416,7 +2397,6 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.guard.step)
 
     def test_in_range_deadline_brakes_quietly_and_accepts_only_new_input_after_rest(self):
-        self.use_chassis_clock()
         self.arm()
         with patch.object(guard, "DistanceStep", DistanceStep):
             self.command("step", dir="back", mm=100, speed=.06)
@@ -2441,7 +2421,6 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.enabled)
 
     def test_back_step_near_target_keeps_session_without_stall_warning(self):
-        self.use_chassis_clock()
         self.arm()
         with patch.object(guard, "DistanceStep", DistanceStep):
             for mm in (98., 98.7):
@@ -2556,6 +2535,19 @@ class GuardTests(unittest.TestCase):
             self.pulse()
         self.assertNotIn(("brake", False), self.b.sent[n:])
 
+    def test_braked_step_checks_every_frame_before_a_new_drive(self):
+        n = self.parked_after_step()
+        self.b.advance(.010)
+        self.b.fb["chassis"]["vx"] = .006
+        self.b.snapshot()
+        self.b.advance(.011)
+        self.b.fb["chassis"]["vx"] = 0.
+        self.command("pulse", dir="forward", speed=.03)
+        self.assertFalse(self.guard.enabled)
+        self.assertIn("底盘再次移动", self.out[-1]["message"])
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+        self.assertNotIn(("drive", .03, 0, 0), self.b.sent[n:])
+
     def test_resume_requires_a_fresh_final_stationary_sample(self):
         n = self.parked_after_step()
         self.command("pulse", dir="forward", speed=.03)
@@ -2568,6 +2560,7 @@ class GuardTests(unittest.TestCase):
 
     def test_frozen_source_clock_while_braked_does_not_allow_resume(self):
         n = self.parked_after_step()
+        self.b.chassis_clock = False
         self.b.fb["chassis"]["stamp_s"] = self.b.now - .02
         for _ in range(7):
             self.pulse()
@@ -2578,13 +2571,14 @@ class GuardTests(unittest.TestCase):
 
     def test_reused_sample_at_resume_keeps_brake_and_release_cancels_press(self):
         n = self.parked_after_step()
+        self.b.chassis_clock = False
         self.b.fb["chassis"]["stamp_s"] = self.guard.brake_monitor.stamp
         self.b.ros["feedback_age_s"]["chassis"] += .021
         self.pulse("left")
         self.assertTrue(self.guard.enabled)
         self.assertNotIn(("drive", 0, .03, 0), self.b.sent[n:])
         self.b.ros["feedback_age_s"]["chassis"] = .02
-        self.b.fb["chassis"].pop("stamp_s")
+        self.b.chassis_clock = True
         self.pulse()
         self.assertNotIn(("brake", False), self.b.sent[n:])
 
@@ -2618,7 +2612,6 @@ class GuardTests(unittest.TestCase):
         self.assertGreater([m[2] for m in self.b.sent[n:] if m[0]=="drive"][-1], 0.)
 
     def test_continued_slow_drift_after_braking_does_not_count_as_rest(self):
-        self.use_chassis_clock()
         n = self.parked_after_step()
         self.b.fb["chassis"]["vx"] = .0024
         for _ in range(30):
@@ -2634,7 +2627,6 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(any(m[0]=="drive" and any(m[1:]) for m in self.b.sent[n:]))
 
     def test_slow_drift_during_a_jog_holds_once_and_never_continues_the_old_jog(self):
-        self.use_chassis_clock()
         self.arm()
         self.command("pause")
         for _ in range(14):
@@ -2657,6 +2649,7 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn(("brake",False), self.b.sent[n:])
 
     def test_step_clock_drift_disarms_and_brakes(self):
+        self.b.chassis_clock = False
         self.b.fb["chassis"]["stamp_s"] = 600.
         self.arm()
         with patch.object(guard, "DistanceStep", DistanceStep):

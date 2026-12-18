@@ -1119,6 +1119,7 @@ class Guard:
             # idle frame. Keep braking until an explicit new drive request.
             self.braked_stamp = self.motion_floor = self.serial
             self.stamps.clear()
+            self.brake_monitor.recheck = False
             self.paused = None
             self.next_report = 0
             self.send(event("info", "通信及停稳反馈已确认，等待新操作，底盘继续请求制动"))
@@ -1196,7 +1197,10 @@ class Guard:
         if self.step and self.step.done:
             if self.brake_requested:
                 self.braked_stamp = self.serial
-                self.brake_monitor = self.step
+                try:
+                    self.brake_monitor = PauseBrake.from_step(self.step, sample, now)
+                except ValueError as exc:
+                    raise Rejected(str(exc)) from exc
             if self.step.warning:
                 self.completed["step"] = dict(active=False, status="incomplete",
                                               progress=self.step.progress, **self.step_fields())
