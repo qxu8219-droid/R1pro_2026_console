@@ -1,49 +1,149 @@
 name: Desktop packages
-on: workflow_dispatch
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '已有 Release 标签（仅 main 可补发）。留空只构建并验证所选分支。'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
+
 jobs:
+  source:
+    runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        name: Resolve an annotated release tag on main or the preview commit
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          sha=$(node scripts/desktop-assets.cjs source "$RELEASE_TAG")
+          echo "Building $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: source
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
-            target: --linux deb AppImage --x64
+            target: linux-x64
+            args: --linux deb AppImage --x64
+            executable: linux-unpacked/r1-console
+            archive: linux-unpacked/resources/app.asar
           - os: windows-latest
-            target: --win nsis zip --x64
-          - os: macos-latest
-            target: --mac dmg zip --arm64 --x64
+            target: win-x64
+            args: --win nsis zip --x64
+            executable: win-unpacked/R1 Console.exe
+            archive: win-unpacked/resources/app.asar
+          - os: macos-26
+            target: mac-arm64
+            args: --mac dmg zip --arm64 --config.mac.identity=-
+            executable: mac-arm64/R1 Console.app/Contents/MacOS/R1 Console
+            archive: mac-arm64/R1 Console.app/Contents/Resources/app.asar
+          - os: macos-26-intel
+            target: mac-x64
+            args: --mac dmg zip --x64 --config.mac.identity=-
+            executable: mac/R1 Console.app/Contents/MacOS/R1 Console
+            archive: mac/R1 Console.app/Contents/Resources/app.asar
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: app
     steps:
+      # Packaging tools come from the workflow commit. Only the resolved app is bundled.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          path: tools
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+          path: app
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-          cache: npm
+          package-manager-cache: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
       - run: python -m pip install numpy==1.26.4
-      - run: npm ci
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
       - run: python -B -m unittest discover -s tests
       - if: runner.os == 'Linux'
         run: |
-          node --test tests/motion.test.cjs tests/repository.test.cjs tests/transport.test.cjs
+          node --test tests/*.test.cjs
           xvfb-run -a npm run test:ui
-      - run: npx electron-builder ${{ matrix.target }} --publish never
+      - run: npx --no-install electron-builder ${{ matrix.args }} --publish never
+      - name: Check packaged files and stage only the two expected installers
+        run: node ../tools/scripts/desktop-assets.cjs stage "${{ matrix.target }}" "release/${{ matrix.archive }}" ../packages
+      - name: Check macOS architecture and ad hoc signature
+        if: runner.os == 'macOS'
+        env:
+          EXECUTABLE: release/${{ matrix.executable }}
+        run: |
+          test "$(lipo -archs "$EXECUTABLE")" = "$(uname -m)"
+          codesign --verify --deep --strict "${EXECUTABLE%/Contents/MacOS/*}"
+          codesign --display --verbose "$EXECUTABLE"
+      - name: Record Windows signature status
+        if: runner.os == 'Windows'
+        run: Get-AuthenticodeSignature release/*.exe, 'release/win-unpacked/R1 Console.exe' | Format-Table Status, Path
+      - name: Exercise packaged app with an isolated profile and simulator
+        shell: bash
+        env:
+          R1_EXECUTABLE: ${{ github.workspace }}/app/release/${{ matrix.executable }}
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a node tests/ui.cjs
+          else
+            node tests/ui.cjs
+          fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: R1-Console-${{ matrix.os }}
-          path: |
-            release/*.deb
-            release/*.AppImage
-            release/*.exe
-            release/*.dmg
-            release/*.zip
-            docs/操作卡.md
-            configs/robot.example.json
+          name: packages-${{ matrix.target }}
+          path: packages/*
+          compression-level: 0
+          retention-days: 7
           if-no-files-found: error
+
+  publish:
+    needs: [source, build]
+    if: inputs.release_tag != '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency: desktop-assets-${{ inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+      - name: Upload eight packages and SHA256SUMS, then verify GitHub digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ needs.source.outputs.sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/desktop-assets.cjs publish "$RELEASE_TAG" packages
