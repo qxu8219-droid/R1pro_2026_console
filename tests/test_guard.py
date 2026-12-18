@@ -340,15 +340,41 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
-    def test_jog_stall_aborts_and_holds_measured_pose(self):
+    def test_jog_timeout_stops_advancing_until_still_without_disarming(self):
         self.arm()
         self.command("jog", arm="left", joint=1, delta=1)
-        for _ in range(80):
+        for _ in range(120):
             self.pulse()
+            self.assertTrue(self.guard.enabled)
+            if self.guard.jog.hold_pose is not None:
+                break
+        self.assertEqual(self.out[-1]["data"]["arm_jog"]["status"], "holding")
+        self.assertEqual(self.b.sent[-1], ("arm", "left", [0.0] * 7, 0.08))
+        self.b.fb["arm_left"]["pos"][0] = .0001
+        for _ in range(25):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        result = self.guard.completed["arm_jog"]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertAlmostEqual(result["traveled_deg"], math.degrees(.0001))
+        self.assertLess(result["progress"], 1.)
+        self.assertEqual(sum(m.get("level") == "warn" for m in self.out), 1)
+        self.assertTrue(all(m[2] == [0.]*7 for m in self.b.sent if m[0]=="arm" and m[3]==.08))
+        self.command("jog", arm="left", joint=1, delta=-1)
+        self.assertIsNotNone(self.guard.jog)
+        self.assertNotIn(("brake", True), self.b.sent)
+
+    def test_jog_timeout_with_continued_motion_does_not_unlock(self):
+        self.arm()
+        self.command("jog", arm="right", joint=1, delta=-1)
+        self.b.fb["arm_right"]["vel"][0] = -.08
+        for _ in range(160):
+            self.pulse()
+            self.assertNotIn("arm_jog", self.guard.completed)
             if not self.guard.enabled:
                 break
         self.assert_released()
-        self.assertEqual(self.b.sent[-1], ("arm", "left", [0.0] * 7, 0.08))
+        self.assertIn("停稳", self.out[-1]["message"])
 
     def test_jog_interruption_rejects_implausible_hold_target(self):
         self.arm()

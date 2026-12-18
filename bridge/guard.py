@@ -280,35 +280,46 @@ class Jog:
         """Latch once, then monitor the real arm independently of the ramp."""
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
-        pair = sample["aligned"][self.side]
-        error, paired_error = (abs(value - abs(self.fields["mm"])) for value in distances)
+        pair = sample["aligned"][self.side] if self.axis_goal is not None else None
+        if pair is not None:
+            error, paired_error = (abs(value - abs(self.fields["mm"])) for value in distances)
         first = self.hold_pose is None
         if first:
             self.early_hold = ahead
-            self.hold_pose = self.last.copy() if ahead or distances[0] >= abs(self.fields["mm"]) else list(pos)
+            if pair is not None:
+                past_goal = distances[0] >= abs(self.fields["mm"])
+            else:
+                j = self.fields["joint"] - 1
+                past_goal = (pos[j] - self.target[j]) * self.offset[j] >= 0
+            self.hold_pose = self.last.copy() if ahead or past_goal else list(pos)
             self.hold_started = now
             self.settle_frames = None
             self.settled = self.goal_frames = 0
         elapsed = now - self.hold_started
         # Check motion relative to the fixed hold independently of the goal.
         moving = max(map(abs, fb["vel"])) >= .05
-        hold_error = max(separation(pos, self.hold_pose), separation(pair["pos"], self.hold_pose))
+        hold_error = separation(pos, self.hold_pose)
+        if pair is not None:
+            hold_error = max(hold_error, separation(pair["pos"], self.hold_pose))
         if elapsed >= .20 and hold_error > math.radians(.3):
             raise Rejected(f"保持后关节偏离固定目标 · 最大偏差 {math.degrees(hold_error):.3f}° > 0.300°")
-        point = ee_position(sample, self.side)
-        drifting = self.settle_frames is not None and (
-            separation(pos, self.rest_joints) > .0015
-            or separation(pair["pos"], self.rest_joints) > .0015
-            or math.dist(point, self.rest_point) > .0005
-            or math.dist(pair["point"], self.rest_point) > .0005
-            or self.axial_drift(distances))
+        point = ee_position(sample, self.side) if pair is not None else None
+        drifting = self.settle_frames is not None and separation(pos, self.rest_joints) > .0015
+        if pair is not None and self.settle_frames is not None:
+            drifting = (drifting or separation(pair["pos"], self.rest_joints) > .0015
+                        or math.dist(point, self.rest_point) > .0005
+                        or math.dist(pair["point"], self.rest_point) > .0005
+                        or self.axial_drift(distances))
         if elapsed >= 1. and (moving or drifting):
             raise Rejected("保持后仍检测到运动，无法确认停稳")
         if elapsed < .20:
             bridge.arm(self.side, self.hold_pose, .08)
             self.commanded = True
             self.last = self.hold_pose
-        if first and self.early_hold:
+        if first and pair is None:
+            notices.append(f"关节步进未到位 · J{self.fields['joint']} 目标 {self.fields['delta_deg']:+d}°，"
+                           f"反馈 {self.fields['traveled_deg']:+.2f}°，已结束本步，等待停稳")
+        elif first and self.early_hold:
             send(event("info", f"末端反馈提前进入目标范围 · {self.fields['axis'].upper()} "
                                f"反馈 {self.fields['displacement_mm']:+.2f} mm，"
                                f"固定上一帧目标（参考 {self.command_fraction * self.fields['mm']:+.2f} mm），等待停稳"))
@@ -323,7 +334,9 @@ class Jog:
             self.settle_frames = None
             self.settled = self.goal_frames = 0
             return False
-        frames = (sample["frames"]["arm_" + self.side], sample["frames"]["ee_" + self.side], self.last_pair)
+        frames = (sample["frames"]["arm_" + self.side],)
+        if pair is not None:
+            frames += (sample["frames"]["ee_" + self.side], self.last_pair)
         if self.settle_frames is None or drifting:
             self.rest_joints = list(pos)
             self.rest_point = point
@@ -339,11 +352,10 @@ class Jog:
             self.goal_frames = 0
         if self.settled < 3:
             return False
+        # Observe past the last hold publication and its DDS lifetime.
+        if (self.early_hold or pair is None) and (elapsed < .35 or now - self.rest_since < .16):
+            return False
         if self.early_hold:
-            # Observe beyond the final hold publication and its DDS lifetime.
-            # Require a stable window as well as distinct fresh goal samples.
-            if elapsed < .35 or now - self.rest_since < .16:
-                return False
             self.hold_arrived = self.goal_frames >= 3
             if not self.hold_arrived:
                 send(event("warn", f"末端本步未到位 · 轴向误差 {error:.2f} mm，配对误差 {paired_error:.2f} mm，"
@@ -372,6 +384,7 @@ class Jog:
             raise Rejected("单帧关节变化超过速度限制")
         if self.axis_goal is None:
             j = self.fields["joint"] - 1
+            self.fields["traveled_deg"] = math.degrees(pos[j] - self.start[j])
             self.progress = min(.99, max(0., (pos[j] - self.start[j]) / self.offset[j]))
         close = (separation(self.target, pos) < math.radians(0.3)
                  and max(map(abs, fb["vel"])) < 0.05)
@@ -392,8 +405,8 @@ class Jog:
             if self.hold_pose is not None or ahead or now - self.started > self.duration + .6:
                 return self.settle_hold(bridge, sample, now, distances, ahead, close, notices, send)
             self.command_fraction = scale
-        elif now - self.started > self.duration + .6:
-            raise Rejected("关节步进超时")
+        elif self.hold_pose is not None or now - self.started > self.duration + .6:
+            return self.settle_hold(bridge, sample, now, None, False, close, notices, send)
         self.commanded = True
         bridge.arm(self.side, pose, JOG_SPEED)
         self.last = pose
@@ -809,8 +822,11 @@ class Guard:
                     self.completed[job.key] = dict(active=False, status="incomplete",
                                                    progress=job.progress, **fields)
                     self.next_report = 0
-                    self.send(event("info", f"末端已停稳 · 本步未确认到位 · {fields['axis'].upper()} "
-                                            f"反馈 {fields['displacement_mm']:+.2f} mm，侧偏 {fields['lateral_mm']:.2f} mm"))
+                    detail = (f"关节 J{fields['joint']} 反馈 {fields['traveled_deg']:+.2f}°"
+                              if job.key == "arm_jog" else
+                              f"末端 {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm，"
+                              f"侧偏 {fields['lateral_mm']:.2f} mm")
+                    self.send(event("info", f"已停稳 · 本步未确认到位 · {detail}"))
                 else:
                     message = ("关节步进完成" if job.key == "arm_jog" else
                                f"末端轴向到位 · {fields['axis'].upper()} 反馈 {fields['displacement_mm']:+.2f} mm，"
