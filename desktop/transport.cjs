@@ -6,6 +6,7 @@ const path = require('node:path')
 const { validLogin, validPin } = require('./config.cjs')
 
 const MAX = 1024 * 1024
+const INPUT_FRESH_MS = 300
 const cameras = ['head_left', 'head_right', 'wrist_left', 'wrist_right']
 const directions = ['forward', 'back', 'left', 'right', 'turn_left', 'turn_right', 'stop']
 function fingerprint(key) {
@@ -77,7 +78,7 @@ class RobotSession {
     this.stopStamp = null
     this.arming = false
     this.pausing = false
-    this.neutralStamp = null
+    this.neutralStamps = new Map()
     this.resuming = false
     this.motionFloor = -1
   }
@@ -135,26 +136,39 @@ class RobotSession {
     clearTimeout(this.timer)
     this.timer = setTimeout(() => this.close('连接或状态反馈超时，已关闭会话'), ms)
   }
+  #pruneNeutralStamps(now, consumed = -1) {
+    // Stamps identify robot frames. Local age also expires a stalled stream.
+    for (const [stamp, received] of this.neutralStamps) {
+      if (stamp <= consumed || this.stamp - stamp > INPUT_FRESH_MS || now - received > INPUT_FRESH_MS) {
+        this.neutralStamps.delete(stamp)
+      }
+    }
+  }
   #observeStatus({stamp, enabled, data:{state}}) {
     if (enabled && !this.enabled) this.motionFloor = stamp
     this.enabled = enabled
     this.stamp = stamp
     if (enabled) this.arming = false
+    if (!enabled || state?.control_paused !== true) this.neutralStamps.clear()
     if (!enabled && state?.mode === 'disarmed') {
       this.stopStamp = null
       this.pausing = this.resuming = false
-      this.neutralStamp = null
       return
     }
     if (!enabled || this.stopStamp !== null) return
     if (state?.control_paused === true) {
       this.pausing = true
-      this.neutralStamp = this.isForeground() ? stamp : null
+      if (this.isForeground()) {
+        // IPC can trail telemetry. Accept a short window of actual frames
+        // from this foreground pause, never arbitrary intervening numbers.
+        const now = performance.now()
+        this.#pruneNeutralStamps(now)
+        this.neutralStamps.set(stamp,now)
+      } else this.neutralStamps.clear()
       // Acknowledge only this parked status. Never synthesize a control pulse.
       this.#transmit({op:'park_ack',stamp})
     } else if (state?.control_paused === false && this.resuming && this.isForeground()) {
       this.pausing = this.resuming = false
-      this.neutralStamp = null
       this.motionFloor = stamp
     }
   }
@@ -167,26 +181,35 @@ class RobotSession {
       if (this.stopStamp === this.stamp) return false
       this.stopStamp = this.stamp
       this.arming = false
+      this.neutralStamps.clear()
       return this.#transmit({op:'stop'})
     }
     if (this.stopStamp !== null) return false
     if (cmd.op === 'pause') {
       if (!this.enabled) return false
-      this.neutralStamp = null
+      this.neutralStamps.clear()
       if (this.pausing && !this.resuming) return false
       this.pausing = true
       this.resuming = false
       return this.#transmit({op:'pause'})
     }
-    if (!this.isForeground() || cmd.stamp < this.motionFloor) return false
+    if (!this.isForeground()) {
+      this.neutralStamps.clear()
+      return false
+    }
+    if (cmd.stamp < this.motionFloor) return false
     if (cmd.op !== 'arm' && !this.enabled) return false
     if (this.pausing) {
-      if (cmd.op !== 'pulse' || cmd.dir !== 'stop' || cmd.stamp !== this.neutralStamp) return false
+      if (cmd.op !== 'pulse' || cmd.dir !== 'stop') return false
+      const now = performance.now()
+      this.#pruneNeutralStamps(now)
+      if (!this.neutralStamps.has(cmd.stamp)) return false
+      this.#pruneNeutralStamps(now,cmd.stamp)
       this.resuming = true
     }
-    if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300) {
+    if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-INPUT_FRESH_MS) {
       const label = {ee:'末端',jog:'关节',step:'底盘步进',grip:'夹爪'}[cmd.op]
-      if (this.enabled && label && cmd.stamp < this.stamp-300) {
+      if (this.enabled && label && cmd.stamp < this.stamp-INPUT_FRESH_MS) {
         this.send({type:'event', level:'warn', code:'plan_rejected', op:cmd.op, stamp:cmd.stamp,
           message:label+'请求未执行，所用反馈已过期，指令未发送'})
       }

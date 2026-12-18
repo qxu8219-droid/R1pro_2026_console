@@ -69,6 +69,56 @@ test('A pause blocks queued work through a fresh foreground zero and confirmed r
   assert.deepEqual(sent.filter(c=>c.op==='pulse').map(c=>c.dir),['forward','stop','stop','forward'])
 })
 
+test('A foreground renderer one frame behind can resume with each paused stamp only once',t=>{
+  const {s,status,sent}=parkedFixture(t)
+  const pulse=(stamp,dir='stop')=>s.write({op:'pulse',stamp,dir,speed:.03})
+  status(100,false)
+  s.write({op:'pause'})
+  status(200,true)
+  for(let stamp=300;stamp<=800;stamp+=100) {
+    status(stamp,true)
+    assert.equal(pulse(stamp-50),false,'never observed this stamp')
+    assert.equal(pulse(stamp-100,'forward'),false)
+    assert.ok(pulse(stamp-100))
+    assert.equal(pulse(stamp-100),false,'duplicate neutral')
+  }
+  assert.deepEqual(sent.filter(c=>c.op==='pulse').map(c=>c.stamp),[200,300,400,500,600,700])
+  assert.equal(pulse(800,'left'),false)
+  status(900,false)
+  assert.equal(pulse(800,'left'),false)
+  assert.ok(pulse(900,'left'))
+})
+
+test('Neutral recovery expires by local age and source time and never crosses a pause or focus change',t=>{
+  let elapsed=0
+  t.mock.method(performance,'now',()=>elapsed)
+  const {s,status,focus}=parkedFixture(t)
+  const zero=stamp=>s.write({op:'pulse',stamp,dir:'stop',speed:.03})
+  status(100,true)
+  elapsed+=301
+  assert.equal(zero(100),false,'stale even with no newer status')
+  status(200,true)
+  status(501,true)
+  assert.equal(zero(200),false,'delayed batch contains expired frames')
+  status(502,true)
+  assert.ok(zero(502))
+  assert.equal(zero(501),false,'cannot regress after accepting a newer neutral')
+  status(503,true)
+  focus(false)
+  assert.ok(s.write({op:'pause'}))
+  status(504,true)
+  focus(true)
+  status(505,true)
+  assert.equal(zero(503),false,'preceding pause')
+  assert.equal(zero(504),false,'background frame')
+  assert.ok(zero(505))
+  status(506,true)
+  focus(false)
+  status(507,true)
+  focus(true)
+  assert.equal(zero(506),false,'lost focus before the renderer replied')
+})
+
 test('A second pause cancels a pending resume, and stop supersedes every pause',t=>{
   const {s,status,sent,focus}=parkedFixture(t)
   const zero=stamp=>s.write({op:'pulse',stamp,dir:'stop',speed:.03})
