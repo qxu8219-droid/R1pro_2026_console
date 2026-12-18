@@ -1,11 +1,18 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
+const { inflateSync } = require('node:zlib')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { RobotSession, validateCommand, commandFor, parseModel, fingerprint } = require('../desktop/transport.cjs')
 const { loadRobotConfig } = require('../desktop/config.cjs')
+
+function sourceFor(name) {
+  const encoded=commandFor(name).match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1]
+  const payload=Buffer.from(encoded,'base64')
+  return name==='guard' ? inflateSync(payload) : payload
+}
 
 test('Only allow the configured input levels and joint numbers', () => {
   assert.equal(validateCommand({op:'stop'}),true)
@@ -103,13 +110,30 @@ test('SSH status watchdog survives a brief UI gap but requires telemetry every 1
   assert.equal(s.closed,true)
   assert.match(reasons[0],/反馈超时/)
 })
-test('Only the bundled SSH scripts run and each composed source compiles without ROS', () => {
-  assert.throws(()=>commandFor('other'))
+test('Only bundled SSH programs are allowed; Python unpacks and compiles without starting them', () => {
+  for(const bad of ['other','../guard','guard;exit'])assert.throws(()=>commandFor(bad))
+  // Run only the Python loader. Intercept its inner exec so no bridge code
+  // is evaluated, even with the same __name__ as the remote python -c.
+  const compileOnly = `
+import sys
+compiled = []
+def capture(source, filename, mode):
+    code = compile(source, filename, mode)
+    sys.stdout.buffer.write(source)
+    return code
+scope = {"__name__": "__main__", "__package__": None, "compile": capture, "exec": compiled.append}
+exec(sys.stdin.buffer.read(), scope)
+assert len(compiled) == 1 and compiled[0].co_filename == sys.argv[1]
+assert "__name__" in compiled[0].co_names
+`
   for(const name of ['guard','camera','model']){
     const script=commandFor(name)
-    const src=Buffer.from(script.match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1], 'base64')
-    const check=spawnSync('python3',['-c','import sys;compile(sys.stdin.read(), "ssh", "exec")'],{input:src})
+    const loader=script.match(/exec \/usr\/bin\/python3 -Bu -c "([^"]+)"$/)[1]
+    const src=sourceFor(name)
+    const check=spawnSync(process.platform==='win32'?'python':'python3',
+      ['-IB','-c',compileOnly,'<r1-'+name+'>'],{input:loader})
     assert.equal(check.status,0,String(check.stderr))
+    assert.ok(check.stdout.equals(src),name+' loader must compile the complete source')
     assert.doesNotMatch(String(src),/http\.client|8080|r1pro_web_console|requests\./)
   }
 })
@@ -169,17 +193,17 @@ test('Bounded distance and Cartesian commands only allow explicit axes, steps an
 })
 test('Model download and guard both inline the same ECU-aware SDK selector',()=>{
   for(const entry of ['guard','model']){
-    const encoded=commandFor(entry).match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1]
-    const source=Buffer.from(encoded,'base64').toString()
+    const source=sourceFor(entry).toString()
     assert.ok(source.includes('def read_sdk_model('))
     assert.ok(source.indexOf('def read_sdk_model(')<source.lastIndexOf('read_sdk_model('))
   }
 })
 test('Robot-side source includes the motion planners without local imports',()=>{
   const code=commandFor('guard')
-  const src=Buffer.from(code.match(/b64decode\('([A-Za-z0-9+/=]+)'\)/)[1], 'base64').toString()
+  const src=sourceFor('guard').toString()
   assert.match(src,/class ArmKinematics:/)
   assert.match(src,/class DistanceStep:/)
+  assert.ok(Buffer.byteLength(code)<Buffer.byteLength(src))
   assert.ok(Buffer.byteLength(code)<120*1024)
 })
 

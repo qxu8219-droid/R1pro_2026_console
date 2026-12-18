@@ -1,6 +1,7 @@
 const { Client } = require('ssh2')
 const { createHash } = require('node:crypto')
 const { readFileSync } = require('node:fs')
+const { deflateSync } = require('node:zlib')
 const path = require('node:path')
 const { validLogin, validPin } = require('./config.cjs')
 
@@ -33,14 +34,20 @@ function commandFor(name) {
   const files = name === 'guard' ? ['ros','sdk_model','kinematics','step','guard']
     : name === 'model' ? ['sdk_model','model'] : ['camera']
   const source = files.map(f => readFileSync(path.join(__dirname, '../bridge', f + '.py'),'utf8')).join('\n')
-  const code = Buffer.from(source).toString('base64')
+  // Keep the combined guard well below the remote shell's single-argument
+  // limit. The shell receives only the base64 alphabet, never Python source.
+  const guard = name === 'guard'
+  const code = (guard ? deflateSync(source) : Buffer.from(source)).toString('base64')
+  const payload = `base64.b64decode('${code}')`
+  const loader = guard ? `import base64,zlib;exec(compile(zlib.decompress(${payload}),'<r1-guard>','exec'))`
+    : `import base64;exec(compile(${payload},'<r1-${name}>','exec'))`
   const ros = name !== 'model' ? [
     'source /opt/ros/humble/setup.bash >/dev/null',
     'source "$HOME/galaxea/sdk/setup.bash" >/dev/null',
     'export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTRTPS_DEFAULT_PROFILES_FILE=/opt/galaxea/find_server/super_client_profile.xml',
     'unset ROS_DISCOVERY_SERVER FASTDDS_DEFAULT_PROFILES_FILE',
   ] : []
-  return [...ros, `exec /usr/bin/python3 -Bu -c "import base64;exec(compile(base64.b64decode('${code}'),'<r1-${name}>','exec'))"`].join(' && ')
+  return [...ros, `exec /usr/bin/python3 -Bu -c "${loader}"`].join(' && ')
 }
 function parseModel(bytes) {
   const idx = bytes.indexOf(10)
