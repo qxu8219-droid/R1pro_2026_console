@@ -5,7 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from bridge.kinematics import ArmKinematics, IKPlanRejected
+from bridge.kinematics import ArmKinematics, CartesianPath, IKPlanRejected
 
 try:
     import numpy as np
@@ -170,6 +170,81 @@ class SolveTests(unittest.TestCase):
                 bounds[0][1] = START[0] + .0015
             with self.subTest(reason=reason), self.assertRaises(IKPlanRejected):
                 self.solver.plan("left", START, "z", 5, [0.]*4, ref, bounds)
+
+    def test_long_downward_plan_tracks_the_line_and_preserves_holding_bias(self):
+        torso = [0.] * 4
+        reference = START.copy()
+        reference[3] += .0026
+        path = self.solver.plan("left", START, "z", -100, torso, reference, self.solver.limits["left"])
+        self.assertEqual(path.command(0), reference)
+        for evaluate, origin, tolerance, angular in (
+            (path.measured, START, .00005, .0002), (path.command, reference, .0004, .005)
+        ):
+            p0 = self.solver.tip_position("left", origin, torso)
+            r0 = forward("left", origin)[1]
+            for t in np.linspace(0., 1., 121):
+                q = evaluate(float(t))
+                p = self.solver.tip_position("left", q, torso)
+                self.assertLess(math.dist(np.subtract(p, p0), [0., 0., -.1*t]), tolerance)
+                self.assertLess(np.max(abs(forward("left", q)[1] - r0)), angular)
+                np.testing.assert_allclose(np.subtract(path.command(t), path.measured(t)),
+                                           np.subtract(reference, START), atol=1e-12)
+
+    def test_long_path_has_continuous_velocity_and_acceleration_and_bounded_jerk(self):
+        path = self.solver.plan("left", START, "z", -100, [0.]*4, START, self.solver.limits["left"])
+        # One-sided derivatives recover the exact slope and curvature of each cubic.
+        for t in (1/6, 2/6, 3/6, 4/6, 5/6):
+            derivatives = []
+            for h in (-.001, .001):
+                a, b, c, d = (np.array(path.command(t + i*h)) for i in range(4))
+                derivatives.append([(-11*a+18*b-9*c+2*d)/(6*h), (2*a-5*b+4*c-d)/h**2])
+            np.testing.assert_allclose(*derivatives, atol=1e-8, rtol=0)
+        limits = (.15, .5, 2.5)
+        duration = path.duration(*limits)
+        progress = np.linspace(0., 1., 1001)
+        samples = [path.command(t**4*(35-84*t+70*t**2-20*t**3)) for t in progress]
+        for order, bound in enumerate(limits, 1):
+            peak = np.max(abs(np.diff(samples, n=order, axis=0))) / (duration/1000)**order
+            self.assertLessEqual(peak, bound)
+
+    def test_refinement_rejects_a_shifted_path_outside_command_tolerance(self):
+        reference = START.copy()
+        reference[3] += .0045  # Starts within 3 mm, but reaches over 0.4 mm of path error.
+        with self.assertRaisesRegex(IKPlanRejected, "路径或朝向"):
+            self.solver.plan("left", START, "z", -100, [0.]*4, reference, self.solver.limits["left"])
+
+    def test_refined_control_hull_checks_bias_between_safe_knots(self):
+        # All knots are <= 0.2 rad. An interior control reaches ~0.252 rad,
+        # inside the 0.5 degree margin only before adding the holding bias.
+        knots = [[x] + [0.]*6 for x in (0., 0., .2, .2, 0., 0., 0.)]
+        limits = [(-2., .262)] * 7
+        CartesianPath(knots, [0.]*7, limits)
+        with self.assertRaisesRegex(IKPlanRejected, "限位"):
+            CartesianPath(knots, [.003] + [0.]*6, limits)
+
+    def test_refinement_cannot_restart_the_planning_deadline(self):
+        solve = self.solver._waypoints
+        with patch("bridge.kinematics.time.monotonic", return_value=0.) as clock:
+            def delayed(*args, **kwargs):
+                points = solve(*args, **kwargs)
+                clock.return_value += .055
+                return points
+            with patch.object(self.solver, "_waypoints", side_effect=delayed):
+                with self.assertRaisesRegex(IKPlanRejected, r"超时.*110\.00 ms"):
+                    self.solver.plan("left", START, "z", -100, [0.]*4, START, self.solver.limits["left"])
+
+    def test_nonfinite_start_rotation_does_not_trigger_another_fit(self):
+        chain = self.solver._chains["left"]
+        forward_fk = chain.forward
+        def faulty(q):
+            p, r, jac = forward_fk(q)
+            # FK validation uses the fitted pose rather than the IK iterate.
+            if isinstance(q, list) and q == START:
+                r[0, 0] = math.nan
+            return p, r, jac
+        with patch.object(chain, "forward", side_effect=faulty):
+            with self.assertRaisesRegex(ValueError, "数值异常"):
+                self.solver.plan("left", START, "z", -100, [0.]*4, START, self.solver.limits["left"])
 
     def test_all_waypoints_share_one_deadline(self):
         clock = 10.

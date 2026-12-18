@@ -19,6 +19,7 @@ class ContinuityTests(unittest.TestCase):
             (START, "x", 200, .020, 7.5),
             (START, "x", 200, .020, 15),
             (START, "x", 200, .020, 30),
+            (START, "z", -100, .020, 15),
             (START, "y", -200, .020, 7.5),
             (START, "y", -200, .020, 15),
             (START, "y", -200, .020, 30),
