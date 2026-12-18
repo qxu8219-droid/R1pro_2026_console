@@ -6,7 +6,6 @@ const path = require('node:path')
 const { validLogin, validPin } = require('./config.cjs')
 
 const MAX = 1024 * 1024
-const INPUT_FRESH_MS = 300
 const cameras = ['head_left', 'head_right', 'wrist_left', 'wrist_right']
 const directions = ['forward', 'back', 'left', 'right', 'turn_left', 'turn_right', 'stop']
 function fingerprint(key) {
@@ -14,15 +13,15 @@ function fingerprint(key) {
 }
 function validateCommand(c) {
   if (!c || typeof c !== 'object') return false
-  if (c.op === 'stop' || c.op === 'pause') return true
-  if (!Number.isSafeInteger(c.stamp) || c.stamp < 0) return false
+  if (c.op === 'stop') return true
   if (c.op === 'arm') return true
   if (c.op === 'pulse') return directions.includes(c.dir) && [0.03, 0.06, 0.1].includes(c.speed)
   if (c.op === 'step') return ['forward','back','left','right'].includes(c.dir) &&
     Number.isInteger(c.mm) && c.mm >= 10 && c.mm <= 300 && [0.03,0.06,0.1].includes(c.speed)
   if (c.arm !== 'left' && c.arm !== 'right') return false
   if (c.op === 'ee') return ['x','y','z'].includes(c.axis) &&
-    Number.isInteger(c.mm) && c.mm !== 0 && Math.abs(c.mm) <= 20
+    Number.isInteger(c.mm) && c.mm !== 0 && Math.abs(c.mm) <= 200 &&
+    [7.5,15,30].includes(c.speed_mm_s)
   if (!Number.isInteger(c.delta)) return false
   if (c.op === 'grip') return [2, 5, 10].includes(Math.abs(c.delta))
   return c.op === 'jog' && [1, 2, 5].includes(Math.abs(c.delta)) &&
@@ -67,20 +66,14 @@ function parseModel(bytes) {
 }
 
 class RobotSession {
-  constructor(send, done, trustedPin, isForeground = () => true) {
+  constructor(send, done, trustedPin) {
     this.trustedPin = trustedPin
-    this.isForeground = isForeground
     this.send = send
     this.done = done
     this.client = new Client()
     this.closed = false
     this.stamp = -1
-    this.stopStamp = null
-    this.arming = false
-    this.pausing = false
-    this.neutralStamps = new Map()
-    this.resuming = false
-    this.motionFloor = -1
+    this.enabled = false
   }
   start({host, username, password}) {
     if (!validPin(this.trustedPin)) return this.close('请先配置有效的 robot.json 并重启应用')
@@ -89,12 +82,13 @@ class RobotSession {
     let mismatch = false
     this.client.once('ready', () => {
       if (this.closed) return
+      this.client.setNoDelay(true)
       this.send({type:'event', level:'info', message:'SSH 已连接，正在读取本体反馈'})
       this.client.exec(commandFor('guard'), (err, stream) => {
         if (this.closed) return stream?.end()
-        if (err) return this.close('无法启动只读监测进程')
+        clearTimeout(this.timer)
+        if (err) return this.close('无法启动机器人控制进程')
         this.stream = stream
-        this.watch(12000)
         let buf = ''
         stream.setEncoding('utf8')
         stream.stderr.resume()
@@ -109,16 +103,16 @@ class RobotSession {
               const msg = JSON.parse(line)
               if (msg.type === 'status') {
                 if (!Number.isSafeInteger(msg.stamp) || !msg.data?.ros || !msg.data?.feedback) throw Error()
+                // An out-of-order frame cannot replace a newer reading.
                 if (msg.stamp <= this.stamp) continue
-                this.#observeStatus(msg)
-                if (this.closed) return
-                this.watch(1500)
+                this.stamp = msg.stamp
+                this.enabled = !!msg.enabled
               } else if (msg.type !== 'event') continue
               this.send(msg)
             } catch { return this.close('反馈格式异常，请检查机器人服务') }
           }
         })
-        stream.on('error', () => this.close('监测通道中断'))
+        stream.on('error', () => this.close('控制通道中断'))
         stream.on('close', () => this.close('远端进程退出，请检查 ROS 2 和星海图 SDK'))
       })
     }).on('error', err => {
@@ -134,92 +128,11 @@ class RobotSession {
   }
   watch(ms) {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.close('连接或状态反馈超时，已关闭会话'), ms)
-  }
-  #pruneNeutralStamps(now, consumed = -1) {
-    // Stamps identify robot frames. Local age also expires a stalled stream.
-    for (const [stamp, received] of this.neutralStamps) {
-      if (stamp <= consumed || this.stamp - stamp > INPUT_FRESH_MS || now - received > INPUT_FRESH_MS) {
-        this.neutralStamps.delete(stamp)
-      }
-    }
-  }
-  #observeStatus({stamp, enabled, data:{state}}) {
-    if (enabled && !this.enabled) this.motionFloor = stamp
-    this.enabled = enabled
-    this.stamp = stamp
-    if (enabled) this.arming = false
-    if (!enabled || state?.control_paused !== true) this.neutralStamps.clear()
-    if (!enabled && state?.mode === 'disarmed') {
-      this.stopStamp = null
-      this.pausing = this.resuming = false
-      return
-    }
-    if (!enabled || this.stopStamp !== null) return
-    if (state?.control_paused === true) {
-      this.pausing = true
-      if (this.isForeground()) {
-        // IPC can trail telemetry. Accept a short window of actual frames
-        // from this foreground pause, never arbitrary intervening numbers.
-        const now = performance.now()
-        this.#pruneNeutralStamps(now)
-        this.neutralStamps.set(stamp,now)
-      } else this.neutralStamps.clear()
-      // Acknowledge only this parked status. Never synthesize a control pulse.
-      this.#transmit({op:'park_ack',stamp})
-    } else if (state?.control_paused === false && this.resuming && this.isForeground()) {
-      this.pausing = this.resuming = false
-      this.motionFloor = stamp
-    }
+    this.timer = setTimeout(() => this.close('连接机器人超时，已关闭会话'), ms)
   }
   write(cmd) {
-    if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return false
-    if (cmd.op === 'pause' && this.arming) cmd = {op:'stop'}
-    if (cmd.op === 'stop') {
-      // Electron and the renderer can observe the same focus/keyboard event.
-      // Drop queued movement until the guard confirms release.
-      if (this.stopStamp === this.stamp) return false
-      this.stopStamp = this.stamp
-      this.arming = false
-      this.neutralStamps.clear()
-      return this.#transmit({op:'stop'})
-    }
-    if (this.stopStamp !== null) return false
-    if (cmd.op === 'pause') {
-      if (!this.enabled) return false
-      this.neutralStamps.clear()
-      if (this.pausing && !this.resuming) return false
-      this.pausing = true
-      this.resuming = false
-      return this.#transmit({op:'pause'})
-    }
-    if (!this.isForeground()) {
-      this.neutralStamps.clear()
-      return false
-    }
-    if (cmd.stamp < this.motionFloor) return false
-    if (cmd.op !== 'arm' && !this.enabled) return false
-    if (this.pausing) {
-      if (cmd.op !== 'pulse' || cmd.dir !== 'stop') return false
-      const now = performance.now()
-      this.#pruneNeutralStamps(now)
-      if (!this.neutralStamps.has(cmd.stamp)) return false
-      this.#pruneNeutralStamps(now,cmd.stamp)
-      this.resuming = true
-    }
-    if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-INPUT_FRESH_MS) {
-      const label = {ee:'末端',jog:'关节',step:'底盘步进',grip:'夹爪'}[cmd.op]
-      if (this.enabled && label && cmd.stamp < this.stamp-INPUT_FRESH_MS) {
-        this.send({type:'event', level:'warn', code:'plan_rejected', op:cmd.op, stamp:cmd.stamp,
-          message:label+'请求未执行，所用反馈已过期，指令未发送'})
-      }
-      return false
-    }
-    if (cmd.op === 'arm') {
-      if (this.modelBusy || this.enabled || this.arming) return false
-      this.arming = true
-    }
-    return this.#transmit(cmd)
+    // Commands are forwarded as issued. Feedback does not gate them.
+    return !this.closed && !!this.stream?.writable && validateCommand(cmd) && this.#transmit(cmd)
   }
   #transmit(cmd) {
     if (this.closed || !this.stream?.writable) return false
@@ -234,16 +147,13 @@ class RobotSession {
     this.stopCamera()
     this.closed = true
     clearTimeout(this.timer)
-    if (this.stream?.writable) this.stream.end(this.stopStamp === this.stamp ? undefined : '{"op":"stop"}\n')
-    if (this.enabled || this.arming || this.stopStamp !== null) {
-      reason = (reason || 'SSH 已断开') + ' · 停控未确认，请立即现场确认停车'
-    }
-    this.done(reason)
-    // Allow the guard to disarm on EOF before closing the whole transport.
-    setTimeout(() => this.client.end(), this.stream ? 850 : 0)
+    // Ending the session sends nothing to the robot. It keeps its last command.
+    this.stream?.end()
+    this.done(reason || '已断开连接')
+    this.client.end()
   }
   async model() {
-    if (!this.stream || this.closed || this.enabled || this.arming || this.stopStamp !== null || this.modelBusy) throw Error('请在只读状态下加载模型')
+    if (!this.stream || this.closed || this.enabled || this.modelBusy) throw Error('请在只读状态下加载模型')
     this.modelBusy = true
     try {
       const bytes = await new Promise((resolve, reject) => {

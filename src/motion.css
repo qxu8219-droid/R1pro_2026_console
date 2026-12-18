@@ -59,7 +59,9 @@
 .mm-input input{font:inherit;margin-left:auto;padding:7px 6px 7px 10px;width:84px;border:1px solid #c5d3e6;border-radius:6px;text-align:right;color:var(--blue);background:white}
 .mm-input input[aria-invalid=true]{border-color:#d94642;color:#b6262b}
 .controls .usage{margin-bottom:12px}
-.end-effector{margin-top:21px;flex:1}
+.end-effector{margin-top:16px;flex:1}
+.ee-speed{margin-top:14px}
+.ee-speed .small-heading{margin-bottom:8px}
 .xyz{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .xyz div{display:flex;flex-direction:column;gap:5px;background:#f4f7fc;border-radius:6px;padding:9px 12px;font-weight:600}
 .xyz span{font-size:11px;color:var(--gray)}
@@ -70,6 +72,7 @@
 .axis-buttons strong{width:24px;text-align:center}
 .axis-buttons svg{width:16px}
 .end-effector p{font-size:12px;line-height:1.65;margin-bottom:16px}
+.end-effector+.enable-zone{position:sticky;bottom:6px;background:white}
 .motion-progress{display:grid;grid-template-columns:auto auto;align-items:center;gap:6px;color:#445673;font-size:12px;margin-bottom:9px}
 .motion-progress .offset-reading{grid-column:1/-1;color:#785016}
 .motion-progress strong{text-align:right;color:var(--blue)}
@@ -82,6 +85,19 @@
 .control-notice .icon-btn:hover:not(:disabled){background:#41526d}
 .controls .enable-zone{padding-top:14px}
 .controls .choices button:disabled,.joint-grid button:disabled{opacity:.76}
+@media(max-height:980px){
+  .end-effector{margin-top:12px}
+  .end-effector .mm-input{margin-top:9px}
+  .ee-speed{display:flex;align-items:center;gap:12px;margin-top:10px}
+  .ee-speed .small-heading{flex-direction:column;align-items:flex-start;gap:1px;font-size:13px;margin:0}
+  .ee-speed .choices{flex:1;gap:5px}
+  .axis-buttons{margin-block:12px;gap:7px}
+  .axis-buttons button{height:clamp(33px,4.2vh,40px)}
+  .end-effector p{margin-bottom:9px}
+}
+@media(max-height:885px){
+  .xyz div{flex-direction:row;align-items:center;padding:6px 7px;font-size:13px}
+}
 @media(max-height:840px){
   .controls .switcher{margin-block:11px 14px}
   .drive-mode{margin-bottom:12px}
@@ -93,10 +109,6 @@
   .controls .enable-zone{padding-top:10px}
   .controls .enable-zone p{margin-bottom:7px}
   .motion-progress{margin-bottom:6px}
-  .end-effector{margin-top:15px}
-  .axis-buttons{margin-block:12px;gap:7px}
-  .axis-buttons button{height:33px}
-  .end-effector p{margin-bottom:9px}
   .mm-input{margin-top:9px}
 }
 .pad button.pushed:disabled{background:var(--blue);color:#fff;border-color:var(--blue)}
@@ -134,8 +146,13 @@
   .controls .distance .pad button{height:46px}
   .drive.distance .pad button>svg{width:18px;height:18px}
   .controls .mm-input input{padding-block:4px}
-  .controls .end-effector{margin-top:9px}
-  .controls .axis-buttons{margin-block:9px}
+  .controls .end-effector{margin-top:7px}
+  .end-effector>.small-heading{margin-bottom:4px}
+  .end-effector .mm-input{margin-top:6px}
+  .end-effector p{line-height:1.4;margin-bottom:5px}
+  .end-effector+.enable-zone .motion-progress{gap:3px;margin-bottom:3px}
+  .ee-speed{margin-top:5px}
+  .controls .axis-buttons{margin-block:7px;gap:6px}
   .controls .axis-buttons button{height:30px}
   .controls .rotation{line-height:1.3}
   .controls .drive.distance .usage{display:none}

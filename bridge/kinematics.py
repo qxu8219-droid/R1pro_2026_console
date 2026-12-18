@@ -17,6 +17,10 @@ class IKPlanRejected(ValueError):
     """A valid incremental target could not be planned. Feedback errors stay fatal."""
 
 
+def valid_ee_step(mm):
+    return type(mm) is int and 1 <= abs(mm) <= 200
+
+
 def _ik_check_time(started):
     now = time.monotonic()
     if now >= started + IK_TIMEOUT_S:
@@ -166,47 +170,62 @@ class _IKChain:
         return tip, frames[-1] @ self.tip_r, jacobian
 
 
+def _ik_spline(knots):
+    """Interpolate equally spaced IK samples with C2 cubic Bezier segments."""
+    n = len(knots) - 1
+    segments = [[a, [], [], b] for a, b in zip(knots, knots[1:])]
+    for q in zip(*knots):
+        # Estimate the two endpoint tangents from the nearest four samples.
+        # Each tangent is per local interval. Matching interior curvatures gives
+        # d[i-1] + 4*d[i] + d[i+1] = 3*(q[i+1] - q[i-1]).
+        d = [0.] * (n+1)
+        d[0] = (-11*q[0] + 18*q[1] - 9*q[2] + 2*q[3]) / 6
+        d[n] = (11*q[n] - 18*q[n-1] + 9*q[n-2] - 2*q[n-3]) / 6
+        upper = [0.] * (n+1)
+        for i in range(1, n):
+            upper[i] = 1 / (4 - upper[i-1])
+            d[i] = (3*(q[i+1]-q[i-1]) - d[i-1]) * upper[i]
+        for i in range(n-1, 0, -1):
+            d[i] -= upper[i] * d[i+1]
+        for i, segment in enumerate(segments):
+            segment[1].append(q[i] + d[i]/3)
+            segment[2].append(q[i+1] - d[i+1]/3)
+    return segments
+
+
 class CartesianPath:
-    """Cubic joint curve through the IK points at 0, 1/3, 2/3 and 1."""
-    def __init__(self, knots, reference, limits):
-        self.start, a, b, self.target = knots
-        if any(len(row) != 7 or not all(map(math.isfinite, row)) for row in (*knots, reference)):
+    """A C2 joint spline driven by one time law for the entire move."""
+    def __init__(self, knots, limits):
+        if len(knots) < 4 or any(len(row) != 7 or not all(map(math.isfinite, row))
+                                 for row in knots):
             raise ValueError("末端轨迹数据无效")
-        self.reference = reference.copy()
-        self.bias = [r-q for r, q in zip(reference, self.start)]
-        if max(map(abs, self.bias)) > math.radians(.3):
-            raise IKPlanRejected("保持目标与关节实测差超过 0.3°，请检查负载与运控")
-        # Interpolate the interior IK solutions in the Bernstein basis.
-        controls = [self.start, [], [], self.target]
-        for q0, q1, q2, q3 in zip(*knots):
-            x, y = 27*q1-8*q0-q3, 27*q2-q0-8*q3
-            controls[1].append((2*x-y)/18)
-            controls[2].append((2*y-x)/18)
-        self.controls = controls
+        self.start, self.target = knots[0], knots[-1]
+        self.segments = _ik_spline(knots)
         # A Bezier curve and each derivative stay in their control hull.
-        # Check the full interval for both the measured and command domains.
-        for row in controls:
-            for q, bias, (lo, hi) in zip(row, self.bias, limits):
-                if not all(lo + _IK_MARGIN <= v <= hi - _IK_MARGIN for v in (q, q+bias)):
-                    raise IKPlanRejected("末端轨迹或保持参考接近关节限位")
+        for segment in self.segments:
+            for row in segment:
+                for q, (lo, hi) in zip(row, limits):
+                    if not lo + _IK_MARGIN <= q <= hi - _IK_MARGIN:
+                        raise IKPlanRejected("末端轨迹接近关节限位")
 
     def measured(self, s):
         if not 0 <= s <= 1:
             raise ValueError("轨迹进度无效")
+        s *= len(self.segments)
+        index = min(int(s), len(self.segments)-1)
+        s -= index
         t = 1-s
         weights = (t**3, 3*t*t*s, 3*t*s*s, s**3)
-        return [sum(w*v for w, v in zip(weights, column)) for column in zip(*self.controls)]
-
-    def command(self, s):
-        if s == 0:
-            return self.reference.copy()
-        return [q+d for q, d in zip(self.measured(s), self.bias)]
+        return [sum(w*v for w, v in zip(weights, column)) for column in zip(*self.segments[index])]
 
     def duration(self, speed, accel, jerk):
-        derivatives, rows = [], self.controls
-        for degree in (3, 2, 1):
-            rows = [[degree*(y-x) for x, y in zip(a, b)] for a, b in zip(rows, rows[1:])]
-            derivatives.append(max(abs(v) for row in rows for v in row))
+        derivatives = [0., 0., 0.]
+        for rows in self.segments:
+            # Convert each derivative from local to global progress.
+            for order, degree in enumerate((3, 2, 1)):
+                factor = degree * len(self.segments)
+                rows = [[factor*(y-x) for x, y in zip(a, b)] for a, b in zip(rows, rows[1:])]
+                derivatives[order] = max(derivatives[order], max(abs(v) for row in rows for v in row))
         q1, q2, q3 = derivatives
         # Chain rule for q(s(t)), with the existing septic time law.
         v, a, j = 2.1875, 7.514, 52.5
@@ -270,43 +289,40 @@ class ArmKinematics:
         return position
 
     def solve(self, side, current, axis, mm, torso=None):
-        return self._waypoints(side, current, axis, mm, torso, 1, time.monotonic())[-1]
+        return self._waypoints(side, current, axis, mm, torso, time.monotonic())[-1]
 
-    def plan(self, side, current, axis, mm, torso, reference, limits):
-        """All IK and path validation share the original planning deadline."""
+    def plan(self, side, current, axis, mm, torso, limits):
+        """All IK and path validation share the solver deadline."""
         started = time.monotonic()
-        knots = self._waypoints(side, current, axis, mm, torso, 3, started)
-        path = CartesianPath(knots, reference, limits)
+        knots = self._waypoints(side, current, axis, mm, torso, started)
+        path = CartesianPath(knots, limits)
         chain = self._chains[side]
         rotation = self._chains["torso"].rotation(torso)
         delta = rotation["xyz".index(axis)] * (mm / 1000.)
         np = self._np
-        # Check the coupled path and the shifted motor reference independently.
         # Never change the measured origin or relax tool attitude to obtain IK.
-        for actual, evaluate in ((True, path.measured), (False, path.command)):
-            p0, r0, _ = chain.forward(evaluate(0))
-            if actual:
-                origin = p0
-            else:
-                path.reference_delta_mm = (rotation @ (p0-origin) * 1000).tolist()
-                if math.hypot(*path.reference_delta_mm) > 3.:
-                    raise IKPlanRejected("保持参考与实测末端距离超过 3 mm，请检查运控")
-            for fraction in (1/6, 1/3, .5, 2/3, 5/6, 1.):
-                _ik_check_time(started)
-                p, r, _ = chain.forward(evaluate(fraction))
-                error = math.hypot(*(p-p0-delta*fraction))
-                if (not math.isfinite(error) or error > (.00005 if actual else .0004)
-                        or not np.isfinite(r).all() or np.max(abs(r-r0)) > (.0002 if actual else .005)):
-                    raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
+        samples = 6 * len(path.segments)
+        p0, r0, _ = chain.forward(path.measured(0))
+        if not np.isfinite(p0).all() or not np.isfinite(r0).all():
+            raise ValueError("末端路径计算数值异常")
+        for i in range(1, samples+1):
+            _ik_check_time(started)
+            fraction = i / samples
+            p, r, _ = chain.forward(path.measured(fraction))
+            error = math.hypot(*(p-p0-delta*fraction))
+            if not math.isfinite(error) or not np.isfinite(r).all():
+                raise ValueError("末端路径计算数值异常")
+            if error > .00005 or np.max(abs(r-r0)) > .0002:
+                raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
         _ik_check_time(started)
         return path
 
-    def _waypoints(self, side, current, axis, mm, torso, count, started):
+    def _waypoints(self, side, current, axis, mm, torso, started):
         if self.reason:
             raise ValueError(self.reason)
         if (type(side) is not str or side not in ("left", "right")
                 or type(axis) is not str or axis not in ("x", "y", "z")
-                or type(mm) is not int or not 1 <= abs(mm) <= 20):
+                or not valid_ee_step(mm)):
             raise ValueError("末端步进参数无效")
         np = self._np
         start = self._feedback(side, current)
@@ -319,6 +335,9 @@ class ArmKinematics:
         q = start.copy()
         error = np.empty(6)
         points = [start.tolist()]
+        # Short moves need four samples for the endpoint tangents. Use twice
+        # the interval count for longer paths to reduce interpolation error.
+        count = 3 if abs(mm) <= 20 else 6
         for segment in range(1, count+1):
             for iteration in range(8):
                 _ik_check_time(started)
