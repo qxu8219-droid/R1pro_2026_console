@@ -5,6 +5,10 @@ const {simulate,simulated,jointData,motionBusy,toRadians,withinLimits}=require('
 const start=()=>simulate(simulated(),{op:'arm'},0)
 const pulse={op:'pulse',dir:'stop',speed:.03}
 
+test('Simulator reports the version of this release',()=>{
+  assert.equal(simulated().data.version,require('../package.json').version)
+})
+
 test('Joint feedback follows group, range and data expiry',()=>{
   const s=start()
   for(const [group,n] of [['left',7],['right',7],['torso',4]]){
