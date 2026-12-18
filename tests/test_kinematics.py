@@ -130,6 +130,47 @@ class SolveTests(unittest.TestCase):
                         np.testing.assert_allclose(end_p - p, np.eye(3)[index] * mm / 1000, atol=2e-5)
                         np.testing.assert_allclose(end_r, r, atol=5e-5)
 
+    def test_cartesian_path_keeps_attitude_and_preserves_each_holding_reference(self):
+        torso = [.12, .27, -.38, .51]
+        reference = START.copy()
+        reference[3] += .0026
+        for side in ("left", "right"):
+            q0 = self.solver.tip_position(side, START, torso)
+            _, orientation = forward(side, START)
+            for index, axis in enumerate("xyz"):
+                for mm in (-15, 5, 15):
+                    with self.subTest(side=side, axis=axis, mm=mm):
+                        path = self.solver.plan(side, START, axis, mm, torso, reference, self.solver.limits[side])
+                        self.assertEqual(path.command(0), reference)
+                        for t in np.linspace(0., 1., 31):
+                            q = path.measured(float(t))
+                            tip = self.solver.tip_position(side, q, torso)
+                            np.testing.assert_allclose(np.subtract(tip, q0), np.eye(3)[index]*t*mm/1000,
+                                                       atol=5e-5, rtol=0)
+                            np.testing.assert_allclose(forward(side, q)[1], orientation, atol=2e-4, rtol=0)
+                            np.testing.assert_allclose(np.subtract(path.command(float(t)), q),
+                                                       np.subtract(reference, START), atol=1e-12)
+
+    def test_plan_refuses_large_reference_gap_and_clipped_command(self):
+        bounds = [pair.copy() for pair in self.solver.limits["left"]]
+        for reason in ("difference", "cap"):
+            ref = START.copy()
+            ref[0] += .01 if reason == "difference" else .002
+            if reason == "cap":
+                bounds[0][1] = START[0] + .0015
+            with self.subTest(reason=reason), self.assertRaises(IKPlanRejected):
+                self.solver.plan("left", START, "z", 5, [0.]*4, ref, bounds)
+
+    def test_all_waypoints_share_one_deadline(self):
+        clock = 10.
+        def advance():
+            nonlocal clock
+            clock += .001
+            return clock
+        with patch("bridge.kinematics.time.monotonic", side_effect=advance):
+            with self.assertRaisesRegex(IKPlanRejected, "超时"):
+                self.solver.plan("left", START, "z", 5, [0.]*4, START, self.solver.limits["left"])
+
     def test_rotated_torso_preserves_base_direction_and_orientation(self):
         torso = [.12, .27, -.38, .51]
         base_r = np.eye(3)
