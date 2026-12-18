@@ -328,6 +328,14 @@ class Bridge:
                                           "faults": "底盘故障状态改变"}[key]
                     self._epoch += 1
             self._samples[key] = (now, value)
+            if key == "chassis":
+                # The guard can run slower than the velocity callbacks. Retain
+                # every received frame between checks, including the sign.
+                if key not in self._history:
+                    self._history[key] = deque(maxlen=32)
+                self._frames[key] = self._frames.get(key, 0) + 1
+                velocity = (value["vx"], value["vy"], value["wz"])
+                self._history[key].append((self._frames[key], value["stamp_s"], velocity, now))
             if key == "torso" or key.startswith(("arm_", "ee_")):
                 stamp = _ros_source_ns(message)
                 # Keep the high-water mark on a clock reset. Replayed messages
@@ -421,6 +429,7 @@ class Bridge:
         aligned = {side: _ros_align(history, side, now) for side in ("left", "right")}
         references = {side: _ros_arm_reference(history, side, now) for side in ("left", "right")}
         return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "epoch_reason": epoch_reason, "frames": frames,
+                "chassis_history": history.get("chassis", ()),
                 "aligned": aligned, "arm_reference": references, "captured_at": now, "reason": reason, "data": data}
 
     def open(self):

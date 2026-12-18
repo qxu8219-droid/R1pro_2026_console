@@ -2,6 +2,13 @@
 import math
 
 
+class ParkedDrift(ValueError):
+    """Integrated low-speed drift with valid, uninterrupted feedback."""
+    def __init__(self, distance_mm, yaw, elapsed):
+        super().__init__(f"制动后底盘发生漂移 · 估算位移 {distance_mm:.4f} mm，"
+                         f"偏航 {yaw:.6f} rad，累计 {elapsed:.2f} s")
+
+
 class DistanceStep:
     _axes = {"forward": (0, 1), "back": (0, -1), "left": (1, 1), "right": (1, -1)}
     _zero = (0., 0., 0.)
@@ -111,9 +118,12 @@ class DistanceStep:
         # Continue the same source clock and drift checks until an explicit
         # post-stop drive request is actually ready for publication.
         _, dt, velocity = self._observe(sample, now)
-        if (max(map(abs, velocity)) >= .005 or abs(self.yaw-self.stopped_yaw) > .005
-                or math.dist(self.rest_position, (self.traveled_mm, self.cross_mm)) > .5):
+        if max(map(abs, velocity)) >= .005:
             raise ValueError("已请求制动的底盘再次移动")
+        distance_mm = math.dist(self.rest_position, (self.traveled_mm, self.cross_mm))
+        yaw = self.yaw - self.stopped_yaw
+        if distance_mm > .5 or abs(yaw) > .005:
+            raise ParkedDrift(distance_mm, yaw, self.stamp-self.rest_stamp)
         return dt > 0
 
     def update(self, sample, now):
@@ -163,8 +173,12 @@ class DistanceStep:
 class PauseBrake:
     """Observe a zero-speed/brake request. This monitor never issues commands."""
 
-    def __init__(self, sample, now):
+    def __init__(self, sample, now, *, recheck=False):
         self.stamp, self.v, self.received = self._feedback(sample, now)
+        self.frame = sample.get("frames", {}).get("chassis")
+        self.recheck = recheck
+        if recheck and max(map(abs, self.v)) >= .005:
+            raise ValueError("已请求制动的底盘再次移动")
         self.start_stamp, self.start_receipt = self.stamp, self.received
         self.started = self.last_tick = self.last_frame = now
         self.rest_since = None
@@ -186,7 +200,7 @@ class PauseBrake:
         # the measured speed including the existing .035 m/s and .1 rad/s margins.
         if math.hypot(v[0], v[1]) > .135 or abs(v[2]) > .40:
             raise ValueError("制动时底盘速度异常")
-        return stamp, v, received
+        return stamp, tuple(v), received
 
     def check_parked(self, sample, now):
         """True only for a distinct, fresh observation after verified standstill."""
@@ -199,23 +213,67 @@ class PauseBrake:
             self.failed = True
             raise
 
+    def _batch(self, sample, now):
+        """Use the latest frame for freshness and the unseen suffix for integration."""
+        latest = self._feedback(sample, now)
+        if (not 0 <= now-self.last_tick <= .1 or now-self.last_frame > .1
+                or not 0 <= latest[0]-self.stamp <= .1):
+            raise ValueError("底盘制动反馈时钟异常")
+        self.last_tick = now
+        if self.frame is None:
+            return (latest,)
+        history = sample.get("chassis_history", ())
+        frame = sample.get("frames", {}).get("chassis")
+        if not history or type(frame) is not int or not 0 <= frame-self.frame <= len(history):
+            raise ValueError("底盘制动反馈帧缺失")
+        seq, stamp, velocity, received = history[-1]
+        if (seq != frame or stamp != latest[0] or velocity != latest[1]
+                or abs(received-latest[2]) > 1e-9):
+            raise ValueError("底盘制动反馈不一致")
+        if frame == self.frame:
+            if stamp != self.stamp:
+                raise ValueError("底盘制动反馈帧异常")
+            return (latest,)
+        count = frame - self.frame
+        rows = history[-count:]
+        for expected, (seq, stamp, velocity, received) in enumerate(rows, self.frame+1):
+            if (seq != expected or not 0 <= now-received < .1 or not 0 < stamp < math.inf
+                    or not all(map(math.isfinite, velocity))
+                    or math.hypot(*velocity[:2]) > .135 or abs(velocity[2]) > .40):
+                raise ValueError("底盘制动反馈帧异常")
+        self.frame = frame
+        return tuple(row[1:] for row in rows)
+
     def _observe(self, sample, now):
-        stamp, v, received = self._feedback(sample, now)
+        # A later hard fault in the same batch takes precedence over drift.
+        drift = None
+        for stamp, v, received in self._batch(sample, now):
+            try:
+                fresh = self._observe_frame(stamp, v, received, now)
+            except ParkedDrift as exc:
+                drift = drift or exc
+        if drift is not None:
+            raise drift
+        return fresh
+
+    def _observe_frame(self, stamp, v, received, now):
         dt = stamp - self.stamp
         drift = (stamp - self.start_stamp) - (received - self.start_receipt)
-        if (not 0 <= now - self.last_tick <= .1 or not 0 <= dt <= .1
-                or now - self.last_frame > .1 or abs(drift) > .03
+        if (not 0 <= dt <= .1 or abs(drift) > .03
                 or (dt > 0 and received <= self.received)
                 or (dt == 0 and (v != self.v or received < self.received - 1e-9))):
             raise ValueError("底盘制动反馈时钟异常")
-        self.last_tick = now
         # Not settling only extends the wait under brake. Rest is still
         # required before any release; feedback, clock and motion after a
         # confirmed stop still trip.
         moving = max(map(abs, v)) >= .005
+        if moving and (self.parked or self.recheck):
+            raise ValueError("已请求制动的底盘再次移动")
+        # After a drift event only continuous exact zero can establish a
+        # new stationary origin. Never re-anchor while a slow slide persists.
+        if self.recheck and not self.parked and any(v):
+            moving = True
         if moving:
-            if self.parked:
-                raise ValueError("已请求制动的底盘再次移动")
             self.rest_since = None
         if dt == 0:
             return False
@@ -237,9 +295,10 @@ class PauseBrake:
         self.x += (math.cos(mid)*vx - math.sin(mid)*vy) * dt
         self.y += (math.sin(mid)*vx + math.cos(mid)*vy) * dt
         self.yaw += wz * dt
-        if math.hypot(self.x, self.y) > .0005 or abs(self.yaw) > .005:
+        distance = math.hypot(self.x, self.y)
+        if distance > .0005 or abs(self.yaw) > .005:
             if self.parked:
-                raise ValueError("制动后底盘发生漂移")
+                raise ParkedDrift(distance*1000, self.yaw, stamp-self.rest_stamp)
             self.rest_since = None
             return False
         if (self.rest_frames >= 3 and now >= self.started + .20

@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from bridge.ros import Bridge, _ros_arm, _ros_pose, _ros_numbers
+from bridge.ros import Bridge, _ros_arm, _ros_chassis, _ros_pose, _ros_numbers
+from bridge.step import PauseBrake
 from bridge import guard
 
 
@@ -23,6 +24,31 @@ class InterlockTests(unittest.TestCase):
         b._history, b._source_ns = {}, {}
         b._motor_topics, b._motor_sources = {}, {}
         b._echoes = {"target_joint_state_arm_left": deque()}
+
+    @patch("bridge.ros.time.monotonic")
+    def test_braking_integrates_interleaved_chassis_samples_without_sending_history(self, clock):
+        # 100 Hz alternate signs cancel over each 20 ms control interval.
+        # Looking only at every second frame simulates a false 0.5 mm slide.
+        b = self.observer
+        for i in range(1101):
+            clock.return_value = 100 + i * .01
+            sec, ns = divmod(self.origin + i * 10**7, 10**9)
+            twist = SimpleNamespace(linear=SimpleNamespace(x=.00005*(-1)**i, y=0.),
+                                    angular=SimpleNamespace(z=0.))
+            msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=ns)),
+                                  twist=twist)
+            b._receive("chassis", _ros_chassis, msg)
+            if i % 2 == 0:
+                sample = b.snapshot()
+                if not i:
+                    monitor = PauseBrake(sample, clock.return_value)
+                else:
+                    monitor.check_parked(sample, clock.return_value)
+        self.assertTrue(monitor.parked)
+        self.assertAlmostEqual(monitor.x, 0.)
+        self.assertLess(len(sample["chassis_history"]), 100)
+        self.assertNotIn("chassis_history", sample["data"])
+        self.assertEqual(sample["data"]["feedback"]["chassis"]["vx"], .00005)
 
     def test_unmatched_command_names_topic_without_claiming_a_source(self):
         b = self.observer

@@ -369,6 +369,56 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.guard.enabled)
         self.assertFalse(self.b.opened)
 
+    def test_integrated_pause_drift_keeps_braking_until_confirmed_zero_and_new_input(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("pause")
+        for _ in range(15):
+            self.pulse()
+        self.assertIsNone(self.guard.paused)
+        self.b.fb["chassis"]["vx"] = .00005
+        first = len(self.b.sent)
+        for _ in range(500):
+            self.pulse()
+        self.assert_paused()
+        old = self.guard.serial
+        for _ in range(40):
+            self.pulse("forward")
+        self.assert_paused()
+        self.assertEqual(sum("漂移" in m.get("message", "") for m in self.out), 1)
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(15):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
+        self.command("pulse", dir="forward", speed=.03, stamp=old)
+        self.assertNotIn(("brake", False), self.b.sent[first:])
+        self.assertTrue(all(m in (("drive",0.,0.,0.),("brake",True)) for m in self.b.sent[first:]))
+        self.pulse("left")
+        self.assertIn(("drive",0.,.03,0.), self.b.sent[first:])
+
+    def test_drift_while_paused_never_releases_brake_or_masks_motion_fault(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("pause")
+        start = len(self.b.sent)
+        for _ in range(18):
+            self.b.advance(.021)
+            self.command("park_ack")
+        self.b.fb["chassis"]["vy"] = -.002
+        for _ in range(21):
+            self.b.advance(.021)
+            self.command("park_ack")
+        self.assert_paused()
+        self.assertTrue(any("漂移" in m.get("message", "") for m in self.out))
+        self.b.fb["chassis"]["vy"] = -.007
+        self.pulse()
+        self.assertFalse(self.guard.enabled)
+        self.assertFalse(self.b.opened)
+        self.assertIn("底盘再次移动", self.out[-1]["message"])
+        self.assertEqual(self.b.sent[-20:], [("drive",0.,0.,0.),("brake",True)]*10)
+        self.assertNotIn(("brake", False), self.b.sent[start:])
+
     def test_broken_return_path_does_not_leave_orphaned_control_lock(self):
         self.use_chassis_clock()
         self.arm()
@@ -2560,14 +2610,43 @@ class GuardTests(unittest.TestCase):
         self.assertGreater([m[2] for m in self.b.sent[n:] if m[0]=="drive"][-1], 0.)
 
     def test_continued_slow_drift_after_braking_does_not_count_as_rest(self):
+        self.use_chassis_clock()
         n = self.parked_after_step()
         self.b.fb["chassis"]["vx"] = .0024
         for _ in range(30):
             self.pulse()
-            if not self.guard.enabled:
-                break
-        self.assertFalse(self.guard.enabled)
+        self.assert_paused()
+        self.assertTrue(any("漂移" in m.get("message", "") for m in self.out))
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(15):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
         self.assertNotIn(("brake", False), self.b.sent[n:])
+        self.assertFalse(any(m[0]=="drive" and any(m[1:]) for m in self.b.sent[n:]))
+
+    def test_slow_drift_during_a_jog_holds_once_and_never_continues_the_old_jog(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.command("pause")
+        for _ in range(14):
+            self.pulse()
+        self.command("jog",arm="left",joint=1,delta=5)
+        self.b.fb["chassis"]["vy"] = .0024
+        for _ in range(13):
+            self.pulse()
+        self.assert_paused()
+        n = len(self.b.sent)
+        self.b.fb["chassis"]["vy"] = 0.
+        for _ in range(25):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
+        self.assertIsNone(self.guard.jog)
+        holds = [msg for msg in self.b.sent[n:] if msg[0]=="arm"]
+        self.assertTrue(holds)
+        self.assertTrue(all(msg[3]==.08 and msg[2]==holds[0][2] for msg in holds))
+        self.assertNotIn(("brake",False), self.b.sent[n:])
 
     def test_step_clock_drift_disarms_and_brakes(self):
         self.b.fb["chassis"]["stamp_s"] = 600.

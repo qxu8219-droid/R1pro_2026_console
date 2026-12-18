@@ -1,6 +1,6 @@
 """Exercise distance control against simulated measured speeds, never a robot."""
 import unittest
-from bridge.step import DistanceStep, PauseBrake
+from bridge.step import DistanceStep, ParkedDrift, PauseBrake
 
 
 def sample(vx=0., vy=0., wz=0., age=0., stamp=None):
@@ -132,6 +132,88 @@ class PauseBrakeTests(unittest.TestCase):
             with self.subTest(velocity=velocity), self.assertRaisesRegex(ValueError, "移动|漂移"):
                 for i in range(13, 101):
                     monitor.check_parked(self.frame(i*.02, *velocity), 1.+i*.02)
+
+    def test_parked_drift_reports_integrated_distance_rotation_and_time(self):
+        for velocity in ((.00005, 0., 0.), (0., 0., -.0005)):
+            monitor = self.parked()
+            with self.subTest(velocity=velocity), self.assertRaisesRegex(
+                    ParkedDrift, r"制动后底盘发生漂移.*mm.*rad.*s"):
+                for i in range(13, 600):
+                    monitor.check_parked(self.frame(i*.02, *velocity), 1.+i*.02)
+            self.assertTrue(monitor.failed)
+            self.assertFalse(monitor.parked)
+
+    def history_frame(self, i, *rows):
+        stamp, v = rows[-1]
+        sample = self.frame(stamp, *v)
+        sample["frames"] = {"chassis": i}
+        sample["chassis_history"] = tuple((j, 600.+t, v, 1.+t) for j, (t, v) in
+                                          enumerate(rows, i-len(rows)+1))
+        return sample
+
+    def parked_history(self):
+        zero = (0., 0., 0.)
+        monitor = PauseBrake(self.history_frame(0, (0., zero)), 1.)
+        for i in range(1, 13):
+            monitor.check_parked(self.history_frame(i, (i*.02, zero)), 1.+i*.02)
+        self.assertTrue(monitor.parked)
+        return monitor
+
+    def test_parked_history_rejects_missing_samples_and_intermediate_faults(self):
+        zero = (0., 0., 0.)
+        for bad in (self.history_frame(14, (.26, zero)),
+                    self.history_frame(14, (.23, zero), (.26, zero)),
+                    self.history_frame(14, (.25, (.005, 0., 0.)), (.26, zero))):
+            monitor = self.parked_history()
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as error:
+                monitor.check_parked(bad, 1.26)
+            self.assertIs(type(error.exception), ValueError)
+            self.assertTrue(monitor.failed)
+
+    def test_repeated_source_stamp_cannot_release_brake_or_extend_watchdog(self):
+        monitor = self.parked_history()
+        zero = (0., 0., 0.)
+        repeated = self.history_frame(13, (.24, zero))
+        repeated["chassis_history"] = ((13, 600.24, zero, 1.26),)
+        for i in range(4):
+            repeated["data"]["ros"]["feedback_age_s"]["chassis"] = .02*i
+            self.assertFalse(monitor.check_parked(repeated, 1.26+.02*i))
+        with self.assertRaises(ValueError):
+            monitor.check_parked(self.history_frame(14, (.35, zero)), 1.35)
+
+    def test_intermediate_drift_cannot_mask_a_later_motion_fault(self):
+        creep = (.0024, 0., 0.)
+        for last in (creep, (.006, 0., 0.)):
+            monitor = self.parked_history()
+            for i in range(13, 23):
+                monitor.check_parked(self.history_frame(i, (i*.02, creep)), 1.+i*.02)
+            with self.subTest(last=last), self.assertRaises(ValueError) as error:
+                monitor.check_parked(self.history_frame(24, (.46, creep), (.48, last)), 1.48)
+            self.assertIs(type(error.exception), ParkedDrift if last == creep else ValueError)
+            self.assertTrue(monitor.failed)
+
+    def test_recheck_requires_continuous_zero_across_all_received_samples(self):
+        zero, creep = (0., 0., 0.), (.00001, 0., 0.)
+        monitor = PauseBrake(self.history_frame(0, (0., creep)), 1., recheck=True)
+        for i in range(2, 62, 2):
+            batch = self.history_frame(i, ((i-1)*.01, creep), (i*.01, zero))
+            self.assertFalse(monitor.check_parked(batch, 1.+i*.01))
+        for i in range(61, 81):
+            confirmed = monitor.check_parked(self.history_frame(i, (i*.01, zero)), 1.+i*.01)
+        self.assertTrue(confirmed)
+        with self.assertRaises(ParkedDrift):
+            for i in range(81, 120):
+                monitor.check_parked(self.history_frame(i, (i*.01, (.0024, 0., 0.))), 1.+i*.01)
+
+    def test_recheck_refuses_movement_even_before_standstill(self):
+        for key in range(3):
+            v = [0.] * 3
+            v[key] = -.005
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                PauseBrake(self.frame(0., *v), 1., recheck=True)
+            monitor = PauseBrake(self.frame(0.), 1., recheck=True)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                monitor.check_parked(self.frame(.02, *v), 1.02)
 
 
 class DistanceTests(unittest.TestCase):

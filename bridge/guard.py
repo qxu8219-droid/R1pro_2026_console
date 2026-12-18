@@ -14,7 +14,7 @@ import time
 
 if __package__:
     from .kinematics import ArmKinematics, IKPlanRejected, valid_ee_step
-    from .step import DistanceStep, PauseBrake
+    from .step import DistanceStep, ParkedDrift, PauseBrake
 
 
 PERIOD = 0.02
@@ -1078,7 +1078,29 @@ class Guard:
         self.next_output = min(self.next_output, now)
         self.control(sample)
         self.report(sample, self.clock())
-        self.send(event("warn", message + "，已请求制动并保留控制权，旧动作不会恢复"))
+        if message:
+            self.send(event("warn", message + "，已请求制动并保留控制权，旧动作不会恢复"))
+
+    def check_brake(self, sample, now):
+        try:
+            return self.brake_monitor.check_parked(sample, now)
+        except ParkedDrift as exc:
+            # Keep the brake engaged. A fresh zero-speed interval and a new
+            # foreground handshake are required before accepting any motion.
+            try:
+                self.brake_monitor = PauseBrake(sample, now, recheck=True)
+            except ValueError as fault:
+                raise Rejected(str(fault)) from fault
+            if not self.paused:
+                raise PauseRequired(str(exc)) from exc
+            # Already parked: never replace an existing fixed arm hold.
+            self.paused.neutral = False
+            self.stamps.clear()
+            self.next_report = 0
+            self.send(event("warn", f"{exc}，继续制动并保留控制权，等待停稳"))
+            return False
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
 
     def park(self, sample, now):
         pause = self.paused
@@ -1089,10 +1111,7 @@ class Guard:
             self.stop_source = sample["data"]["feedback"]["chassis"].get("stamp_s")
         if not pause.hold_once(self.bridge):
             raise Rejected("暂停时无法发送可靠的关节保持目标")
-        try:
-            parked = self.brake_monitor.check_parked(sample, now)
-        except ValueError as exc:
-            raise Rejected(str(exc)) from exc
+        parked = self.check_brake(sample, now)
         still = pause.check_rest(sample, now)
         if (parked and still and now-pause.started >= .20 and pause.neutral
                 and self.clock() < self.pulse_deadline and (not pause.job or pause.holds >= 10)):
@@ -1132,10 +1151,7 @@ class Guard:
         velocity = self.velocity
         notice = None
         if self.brake_monitor:
-            try:
-                fresh = self.brake_monitor.check_parked(sample, now)
-            except ValueError as exc:
-                raise Rejected(str(exc)) from exc
+            fresh = self.check_brake(sample, now)
             if fresh and (self.step or velocity != ZERO):
                 self.brake_monitor = None
                 self.brake_requested = False
@@ -1238,7 +1254,8 @@ class Guard:
             if not self.enabled:
                 self.stop()
             elif not self.paused:
-                raise PauseRequired("操控台暂离")
+                # The desktop already reports the specific reason for its request.
+                raise PauseRequired()
             else:
                 self.paused.neutral = False
                 self.stamps.clear()
