@@ -6,7 +6,7 @@ const path = require('node:path')
 const { validLogin, validPin } = require('./config.cjs')
 
 const MAX = 1024 * 1024
-const cameras = ['head_left', 'head_right', 'wrist_left', 'wrist_right']
+const {Measurement,cameras} = require('./measurement.cjs')
 const directions = ['forward', 'back', 'left', 'right', 'turn_left', 'turn_right', 'stop']
 function fingerprint(key) {
   return 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
@@ -30,8 +30,9 @@ function validateCommand(c) {
 
 // Only these bundled programs are executable. No renderer data enters a shell.
 function commandFor(name) {
-  if (!['guard', 'model', 'camera'].includes(name)) throw Error('无效程序')
+  if (!['guard', 'model', 'camera', 'measure'].includes(name)) throw Error('无效程序')
   const files = name === 'guard' ? ['ros','sdk_model','kinematics','step','guard']
+    : name === 'measure' ? ['sdk_model','kinematics','stereo','capture','measure']
     : name === 'model' ? ['sdk_model','model'] : ['camera']
   const source = files.map(f => readFileSync(path.join(__dirname, '../bridge', f + '.py'),'utf8')).join('\n')
   // Keep the combined guard well below the remote shell's single-argument
@@ -107,6 +108,8 @@ class RobotSession {
                 if (msg.stamp <= this.stamp) continue
                 this.stamp = msg.stamp
                 this.enabled = !!msg.enabled
+                this.readOnly = msg.enabled===false && msg.data.state?.mode==='disarmed'
+                if (!this.readOnly) this.releaseSnapshot()
               } else if (msg.type !== 'event') continue
               this.send(msg)
             } catch { return this.close('反馈格式异常，请检查机器人服务') }
@@ -132,7 +135,12 @@ class RobotSession {
   }
   write(cmd) {
     // Commands are forwarded as issued. Feedback does not gate them.
-    return !this.closed && !!this.stream?.writable && validateCommand(cmd) && this.#transmit(cmd)
+    if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return false
+    if (cmd.op==='arm') {
+      this.readOnly = false
+      this.releaseSnapshot()
+    }
+    return this.#transmit(cmd)
   }
   #transmit(cmd) {
     if (this.closed || !this.stream?.writable) return false
@@ -144,6 +152,7 @@ class RobotSession {
   }
   close(reason) {
     if (this.closed) return
+    this.releaseSnapshot()
     this.stopCamera()
     this.closed = true
     clearTimeout(this.timer)
@@ -187,6 +196,26 @@ class RobotSession {
       })
       return parseModel(bytes)
     } finally { this.modelBusy = false }
+  }
+  snapshot(config,id) {
+    if (typeof id!=='string' || !/^[a-f0-9-]{36}$/.test(id)) return {error:'无效的快照请求'}
+    if (this.closed || !this.readOnly || !this.stream) return {error:'请先进入只读状态'}
+    if (!config) return {error:'请在 robot.json 同目录配置四路 camera_calibration.json 并重启'}
+    this.stopCamera()
+    this.releaseSnapshot()
+    this.measurement = new Measurement(id)
+    return this.measurement.capture(this.client,commandFor('measure'),config)
+  }
+  measure(id,camera,u,v) {
+    if (this.closed || !this.readOnly || !this.measurement || this.measurement.id!==id)
+      return {error:'测量快照已失效，请重新采集'}
+    return this.measurement.click(camera,u,v)
+  }
+  releaseSnapshot(id) {
+    if (this.measurement && (id===undefined || this.measurement.id===id)) {
+      this.measurement.close()
+      this.measurement = null
+    }
   }
   stopCamera() {
     const old = this.feed

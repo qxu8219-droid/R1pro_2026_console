@@ -5,6 +5,13 @@ export type Direction = 'forward'|'back'|'left'|'right'|'turn_left'|'turn_right'
 export type Level = 'info'|'error'|'warn'
 export type Entry = {level:Level, message:string, time:string}
 export type ModelData = {urdf:string, meshes:Record<string,Uint8Array>}
+export type CameraId = keyof typeof cameraNames
+export type XYZ = [number,number,number]
+export type Reading = {target:XYZ,left:XYZ,right:XYZ}
+export type Snapshot = {
+  id:string, images:Record<CameraId,string>, sizes:Record<CameraId,[number,number]>,
+  joints:Record<Group,number[]>, left:XYZ, right:XYZ
+}
 export type Login = {host:string, username:string, password:string}
 export type Group = Side|'torso'
 export type Axis = 'x'|'y'|'z'
@@ -47,6 +54,9 @@ declare global {
   interface Window { robot?: {
     defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,
     connect:(options:Login)=>void, disconnect:()=>void, command:(cmd:Command)=>void,
+    snapshot:(id:string)=>Promise<Snapshot|{error:string}>,
+    measure:(id:string,camera:CameraId,u:number,v:number)=>Promise<{target:XYZ}|{error:string}>,
+    releaseSnapshot:(id:string)=>void,
     camera:(id:string)=>Promise<string|null>, model:()=>Promise<ModelData>,listen:(fn:(msg:Notice)=>void)=>()=>void
   } }
 }

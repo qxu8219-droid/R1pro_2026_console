@@ -28,7 +28,7 @@ function fixture(t) {
   s.client.emit('ready')
   t.after(()=>clearTimeout(s.timer))
   const status=(stamp,enabled)=>stream.emit('data',JSON.stringify({type:'status',stamp,enabled,data:{
-    feedback:{chassis:{vx:0}},ros:{feedback_age_s:{}}
+    feedback:{chassis:{vx:0}},ros:{feedback_age_s:{}},state:{mode:enabled?'armed':'disarmed'}
   }})+'\n')
   return {s,status,sent,events,stream,isEnded:()=>ended}
 }
@@ -115,7 +115,7 @@ test('Only the desktop Escape issues a stop; focus, visibility and lock never se
     }
   }
   const modules={electron,'node:path':path,'./transport.cjs':{RobotSession:OfflineSession},
-    './config.cjs':{loadRobotConfig:()=>({pin:fingerprint(Buffer.from('fake'))})}}
+    './config.cjs':{loadCalibration:()=>null,loadRobotConfig:()=>({pin:fingerprint(Buffer.from('fake'))})}}
   runInNewContext(fs.readFileSync(path.join(__dirname,'../desktop/main.cjs'),'utf8'),
     {require:name=>modules[name],process:{platform:'linux'},__dirname})
   await new Promise(resolve=>setImmediate(resolve))
@@ -177,7 +177,7 @@ exec(sys.stdin.buffer.read(), scope)
 assert len(compiled) == 1 and compiled[0].co_filename == sys.argv[1]
 assert "__name__" in compiled[0].co_names
 `
-  for(const name of ['guard','camera','model']){
+  for(const name of ['guard','camera','model','measure']){
     const script=commandFor(name)
     const loader=script.match(/exec \/usr\/bin\/python3 -Bu -c "([^"]+)"$/)[1]
     const src=sourceFor(name)
@@ -248,7 +248,7 @@ test('Bounded distance and Cartesian commands only allow explicit axes, steps an
     {...ee,axis:'roll'},{...ee,arm:'both'}])assert.equal(validateCommand(c),false)
 })
 test('Model download and guard both inline the same ECU-aware SDK selector',()=>{
-  for(const entry of ['guard','model']){
+  for(const entry of ['guard','model','measure']){
     const source=sourceFor(entry).toString()
     assert.ok(source.includes('def read_sdk_model('))
     assert.ok(source.indexOf('def read_sdk_model(')<source.lastIndexOf('read_sdk_model('))
@@ -271,4 +271,182 @@ test('Do not start a model download while control is enabled',async()=>{
   s.enabled=true
   await assert.rejects(s.model(),/只读状态/)
   assert.equal(called,false)
+})
+
+function cameraProfile() {
+  const identity = [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+  const stereo = identity.map(r=>r.slice())
+  stereo[0][3]=.12
+  const lens = {model:'opencv_pinhole_rational_8d',image_size:[640,480],
+    K:[[400,0,320],[0,400,240],[0,0,1]],D:Array(8).fill(0)}
+  const wrist = {model:'opencv_fisheye_equidistant_4d',image_size:[320,240],
+    K:[[100,0,160],[0,100,120],[0,0,1]],D:[0,0,0,0]}
+  return {
+    intrinsics:{head_left:lens,head_right:lens,wrist_left:wrist,wrist_right:wrist},
+    wrist_handeye:{wrist_left:{T_gripper_camera:identity},wrist_right:{T_gripper_camera:identity}},
+    head_extrinsics:{head_left:{T_torso4_camera:identity},head_right:{T_torso4_camera:stereo}},
+    head_stereo:{T_head_left_head_right:stereo,baseline_m:.12}
+  }
+}
+
+test('Calibration follows robot profile precedence and includes only four-camera geometry',t=>{
+  const {loadCalibration}=require('../desktop/config.cjs')
+  const user=fs.mkdtempSync(path.join(os.tmpdir(),'r1-test-'))
+  t.after(()=>fs.rmSync(user,{recursive:true}))
+  const local=path.join(user,'configs','local')
+  fs.mkdirSync(local,{recursive:true})
+  const file=dir=>path.join(dir,'camera_calibration.json')
+  const data=cameraProfile()
+  data.intrinsics.head_left.result='private path'
+  data.head_stereo.note='private note'
+  data.wrist_handeye.wrist_left.source='private path'
+  fs.writeFileSync(file(user),JSON.stringify(data))
+  assert.deepEqual(loadCalibration(user,user),cameraProfile())
+  fs.writeFileSync(path.join(local,'robot.json'),'{}')
+  assert.equal(loadCalibration(user,user),null)
+  fs.writeFileSync(file(local),'{')
+  assert.equal(loadCalibration(user,user),null)
+  fs.writeFileSync(file(local),JSON.stringify(data))
+  assert.deepEqual(loadCalibration(user,user),cameraProfile())
+  for (const markFailed of [
+    c=>{c.status='provisional'},
+    c=>{c.wrist_handeye.wrist_right.parent='left_gripper_link'},
+    c=>{c.intrinsics.wrist_left.model='opencv_pinhole_rational_8d'},
+    c=>{delete c.intrinsics.wrist_right},
+    c=>{c.intrinsics.head_left.status='failed'},
+    c=>{c.head_extrinsics.head_right.status='provisional'},
+    c=>{c.head_stereo.baseline_gate_80_160mm=false}
+  ]) {
+    const invalid=cameraProfile()
+    markFailed(invalid)
+    fs.writeFileSync(file(local),JSON.stringify(invalid))
+    assert.equal(loadCalibration(user,user),null)
+  }
+  data.intrinsics.head_right.D[1]={source:'not numeric'}
+  fs.writeFileSync(file(local),JSON.stringify(data))
+  assert.equal(loadCalibration(user,user),null)
+})
+
+function measureFixture(t) {
+  const {PassThrough}=require('node:stream')
+  const f=fixture(t)
+  const sent=[],streams=[]
+  f.s.client.exec=(cmd,cb)=>{
+    const channel=new PassThrough()
+    channel.stderr=new PassThrough()
+    channel.write=b=>!!sent.push(JSON.parse(b))
+    channel.close=()=>channel.emit('close')
+    channel.reply=msg=>channel.emit('data',JSON.stringify(msg)+'\n')
+    streams.push(channel)
+    cb(null,channel)
+  }
+  const data={left:[.25,.15,.9],right:[.25,-.15,.9],jpeg:{head_left:'/9j/AAAA',head_right:'/9j/BBBB',wrist_left:'/9j/CCCC',wrist_right:'/9j/DDDD'},
+    joints:{torso:[0,0,0,0],left:Array(7).fill(.1),right:Array(7).fill(-.1)}}
+  t.after(()=>f.s.releaseSnapshot?.())
+  return {...f,streams,data,requests:sent}
+}
+
+test('Read-only stereo uses a dedicated channel, one synchronized set, no motion commands and bounded pixels',async t=>{
+  const {s,status,streams,data,requests,sent}=measureFixture(t)
+  status(10,false)
+  const ready=s.snapshot(cameraProfile(),crypto.randomUUID())
+  streams[0].reply(data)
+  const shot=await ready
+  assert.deepEqual(shot.left,data.left)
+  assert.deepEqual(shot.sizes.wrist_left,[320,240])
+  assert.equal(shot.images.head_left,'data:image/jpeg;base64,'+data.jpeg.head_left)
+  assert.equal(shot.images.wrist_right,'data:image/jpeg;base64,'+data.jpeg.wrist_right)
+  for (const args of [['stale','head_left',0,0],[shot.id,'bad',0,0],[shot.id,'__proto__',1,1],
+      [shot.id,'head_left',-1,0],[shot.id,'head_left',NaN,0],[shot.id,'wrist_right',0,240],
+      [shot.id,'wrist_left',320,0],[shot.id,'head_right',640,0]]) {
+    assert.ok((await s.measure(...args)).error)
+  }
+  const match=s.measure(shot.id,'head_right',315.5,205)
+  assert.ok((await s.measure(shot.id,'head_right',1,2)).error)
+  streams[0].reply({target:[.6,-.1,1]})
+  assert.deepEqual(await match,{target:[.6,-.1,1]})
+  const bad=s.measure(shot.id,'wrist_left',230,115)
+  streams[0].reply({error:'纹理不足'})
+  assert.deepEqual(await bad,{error:'纹理不足'})
+  assert.deepEqual(requests,[cameraProfile(),['head_right',315.5,205],['wrist_left',230,115]])
+  s.releaseSnapshot(shot.id)
+  assert.ok((await s.measure(shot.id,'head_right',3,4)).error)
+  assert.deepEqual(sent,[])
+})
+
+test('Snapshot channel is unavailable during control and invalidated before arming',async t=>{
+  const {s,status,streams,sent}=measureFixture(t)
+  const config=cameraProfile()
+  assert.ok((await s.snapshot(config,crypto.randomUUID())).error)
+  status(10,true)
+  assert.ok((await s.snapshot(config,crypto.randomUUID())).error)
+  status(20,false)
+  assert.ok((await s.snapshot(null,crypto.randomUUID())).error)
+  assert.equal(streams.length,0)
+  const capture=s.snapshot(config,crypto.randomUUID())
+  assert.ok(s.write({op:'arm'}))
+  assert.ok((await capture).error)
+  assert.ok((await s.snapshot(config,crypto.randomUUID())).error)
+  assert.equal(streams.length,1)
+  assert.deepEqual(sent,[{op:'arm'}])
+})
+
+test('Stale snapshot, malformed reply and timed out request cannot return a previous point',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {s,status,streams,data}=measureFixture(t)
+  status(10,false)
+  clearTimeout(s.timer)
+  const config=cameraProfile()
+  const old=s.snapshot(config,crypto.randomUUID())
+  streams[0].reply(data)
+  const shot=await old
+  const first=s.measure(shot.id,'head_right',300,230)
+  const second=s.snapshot(config,crypto.randomUUID())
+  streams[0].reply({target:[1,2,3]})
+  assert.ok((await first).error)
+  streams[1].reply(data)
+  const next=await second
+  assert.notEqual(next.id,shot.id)
+  s.releaseSnapshot(shot.id)
+  const point=s.measure(next.id,'head_left',25,35)
+  streams[1].reply({target:[null,2,3]})
+  assert.ok((await point).error)
+  const pending=s.snapshot(config,crypto.randomUUID())
+  t.mock.timers.tick(30000)
+  assert.ok((await pending).error)
+  const final=s.snapshot(config,crypto.randomUUID())
+  streams[3].reply(data)
+  const last=await final
+  assert.ok(last.id)
+  t.mock.timers.tick(120001)
+  assert.ok((await s.measure(last.id,'wrist_right',200,100)).error)
+})
+
+test('Closing the view before the first frame cancels that capture only',async t=>{
+  const {s,status,streams,data}=measureFixture(t)
+  status(10,false)
+  const id=crypto.randomUUID()
+  const capture=s.snapshot(cameraProfile(),id)
+  let closed=false
+  streams[0].on('close',()=>{closed=true})
+  s.releaseSnapshot(id)
+  assert.equal(closed,true)
+  assert.ok((await capture).error)
+  const nextId=crypto.randomUUID()
+  const next=s.snapshot(cameraProfile(),nextId)
+  s.releaseSnapshot(id)
+  streams[0].reply(data)
+  streams[1].reply(data)
+  assert.equal((await next).id,nextId)
+})
+
+test('A missing wrist or a closed session invalidates the entire snapshot',async t=>{
+  const {s,status,streams,data}=measureFixture(t)
+  status(10,false)
+  const shot=s.snapshot(cameraProfile(),crypto.randomUUID())
+  streams[0].reply({...data,jpeg:{...data.jpeg,wrist_right:null}})
+  assert.ok((await shot).error)
+  const pending=s.snapshot(cameraProfile(),crypto.randomUUID())
+  s.close()
+  assert.ok((await pending).error)
 })

@@ -1,8 +1,8 @@
 const {app, BrowserWindow, ipcMain, Menu} = require('electron')
 const path = require('node:path')
 const {RobotSession} = require('./transport.cjs')
-const {loadRobotConfig} = require('./config.cjs')
-let win, session, robot
+const {loadRobotConfig,loadCalibration} = require('./config.cjs')
+let win, session, robot, calibration
 
 function disconnect(reason) { session?.close(reason) }
 function stop(message) {
@@ -53,9 +53,14 @@ ipcMain.on('connect', (e, options) => {
 ipcMain.on('disconnect', e => { if (valid(e)) disconnect() })
 ipcMain.on('command', (e, cmd) => { if (valid(e)) session?.write(cmd) })
 ipcMain.handle('camera', (e,id) => valid(e) ? session?.camera(id) : null)
+ipcMain.handle('snapshot', (e,id) => valid(e) && session ? session.snapshot(calibration,id) : {error:'请先连接机器人'})
+ipcMain.handle('measure', (e,id,camera,u,v) => valid(e) && session ? session.measure(id,camera,u,v) : {error:'连接已断开'})
+ipcMain.on('release-snapshot', (e,id) => { if (valid(e) && typeof id==='string') session?.releaseSnapshot(id) })
 ipcMain.handle('model', e => valid(e) ? session?.model() : null)
 app.whenReady().then(() => {
-  robot = loadRobotConfig(app.getPath('userData'), app.isPackaged ? null : app.getAppPath())
+  const root = app.isPackaged ? null : app.getAppPath()
+  robot = loadRobotConfig(app.getPath('userData'), root)
+  if (robot) calibration = loadCalibration(app.getPath('userData'), root)
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null)
   createWindow()
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow() })
