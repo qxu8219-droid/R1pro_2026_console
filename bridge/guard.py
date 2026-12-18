@@ -112,6 +112,7 @@ class Guard:
         self.discard_plan()
         if self.lock is None:
             return
+        failed = False
         try:
             if self.enabled:
                 # Repeat for ~200 ms to cover DDS delivery before destroying the publishers.
@@ -120,9 +121,12 @@ class Guard:
                         try:
                             action()
                         except Exception:
-                            pass
+                            failed = True
                     self.sleep(PERIOD)
-            self.send(event("info", "已退出控制"))
+            if failed:
+                self.send(event("error", "停控指令发送不完整，已退出控制，请立即现场确认机器人状态"))
+            else:
+                self.send(event("info", "已退出控制"))
         finally:
             self.enabled = False
             self.jog = self.grip = self.step = None
@@ -331,7 +335,8 @@ def run(guard):
                 break
             lines = (pending + chunk).split(b"\n")
             pending = lines.pop()
-            if len(pending) > 1024 or len(lines) > 16:
+            # A bounded read may contain many valid pulses followed by stop.
+            if len(pending) > 1024 or any(len(line) > 1024 for line in lines):
                 raise ValueError("input overflow")
             commands = [json.loads(line) for line in lines]
         guard.tick(commands)

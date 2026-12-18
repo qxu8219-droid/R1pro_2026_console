@@ -305,6 +305,32 @@ class GuardTests(unittest.TestCase):
         self.assertEqual([e["level"] for e in messages(events, "event")], ["warn"] * 6)
         self.assertTrue(g.enabled)
 
+    def test_buffered_pulses_do_not_swallow_a_manual_stop(self):
+        b, _, g, lock = make()
+        g.tick([dict(op="arm"), dict(op="pulse", dir="forward", speed=.1)])
+        pulse = b'{"op":"pulse","dir":"forward","speed":0.1}\n'
+        batch = pulse * 16 + b'{"op":"stop"}\n'
+        with patch("bridge.guard.select.select", return_value=(1, 0, 0)), \
+                patch("bridge.guard.os.read", side_effect=[batch, b""]):
+            guard.run(g)
+        self.assertFalse(g.enabled)
+        self.assertEqual(b.sent.count(("drive", 0., 0., 0.)), 10)
+        self.assertEqual(b.sent.count(("brake", True)), 10)
+        lock.return_value.close.assert_called_once()
+
+    def test_failed_stop_publication_is_reported_and_other_requests_continue(self):
+        b, events, g, lock = make()
+        g.tick([dict(op="arm")])
+        b.brake = Mock(side_effect=RuntimeError("publish failed"))
+        g.tick([dict(op="stop")])
+        self.assertEqual(b.brake.call_count, 10)
+        self.assertEqual(b.sent[-10:], [("drive", 0., 0., 0.)] * 10)
+        notice = messages(events, "event")[-1]
+        self.assertEqual(notice["level"], "error")
+        self.assertIn("停控指令发送不完整", notice["message"])
+        self.assertFalse(g.enabled)
+        lock.return_value.close.assert_called_once()
+
     def test_closing_the_channel_issues_no_command(self):
         b, events, g, _ = make()
         g.tick([dict(op="arm"), dict(op="pulse", dir="forward", speed=.03)])
