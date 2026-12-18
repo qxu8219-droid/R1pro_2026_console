@@ -1,5 +1,6 @@
 """Exercise the real observer logic without creating ROS nodes or publishers."""
 from collections import deque
+import sys
 import threading
 from types import SimpleNamespace
 import unittest
@@ -20,6 +21,7 @@ class InterlockTests(unittest.TestCase):
         b._lock = threading.Lock()
         b._samples, b._frames = {}, {}
         b._history, b._source_ns = {}, {}
+        b._motor_topics, b._motor_sources = {}, {}
         b._echoes = {"target_joint_state_arm_left": deque()}
 
     def test_unmatched_command_names_topic_without_claiming_a_source(self):
@@ -186,3 +188,175 @@ class InterlockTests(unittest.TestCase):
         self.receive("arm_left", 8_000_000, float("nan"))
         self.assertIsNone(self.aligned())
         self.assertIn("arm_left", self.observer.snapshot()["epoch_reason"])
+
+    def motor(self, stamp, pos=None, mode=0, name="", side="left"):
+        sec, ns = divmod(self.origin + stamp, 10**9)
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=ns)),
+                              p_des=[.1] * 7 if pos is None else pos, mode=mode, name=name)
+        self.observer._receive_motor(side, msg)
+
+    def series(self, clock, count=18, interval=5, start=0, mutate=None):
+        self.observer._motor_sources["left"] = ("synthetic",)
+        for i in range(count):
+            ms = start + i * interval
+            clock.return_value = 100 + ms / 1000
+            stamp = ms * 10**6
+            for key in ("torso", "arm_left", "ee_left"):
+                value = mutate(key, i) if mutate else 0.
+                self.receive(key, stamp, value)
+            offset = mutate("motor_left", i) if mutate else 0.
+            self.motor(stamp + 3_000_000, [.1 + offset] * 7)
+
+    @patch("bridge.ros.time.monotonic")
+    def test_motor_reference_is_private_and_requires_both_clocks(self, clock):
+        b = self.observer
+        self.series(clock, count=10)
+        self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+        self.series(clock, count=8, start=50)
+        sample = b.snapshot()
+        pair = sample["arm_reference"]["left"]
+        self.assertIsNone(sample["arm_reference"]["right"])
+        self.assertEqual(pair["pos"], [.1] * 7)
+        self.assertEqual(pair["skew_ms"], 3.)
+        self.assertEqual(pair["stamp"], (self.origin + 88_000_000) / 1e9)
+        self.assertLess(pair["age"], .05)
+        self.assertNotIn("arm_reference", sample["data"])
+        self.assertNotIn("motor_left", sample["data"]["feedback"])
+        self.assertNotIn("motor_left", sample["data"]["ros"]["feedback_age_s"])
+        self.assertEqual(sample["epoch"], 0)
+        # No timestamp or measured-position substitution if the stream stops.
+        clock.return_value += .051
+        self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+        self.assertIsNotNone(self.aligned())
+
+    @patch("bridge.ros.time.monotonic")
+    def test_motor_reference_rejects_jitter_and_encoder_or_pose_drift(self, clock):
+        for key, delta in (("motor_left", .00051), ("arm_left", .00151),
+                           ("torso", .00151), ("ee_left", .00031)):
+            with self.subTest(key=key):
+                self.setUp()
+                self.series(clock, mutate=lambda k, i: delta if k == key and i == 9 else 0.)
+                self.assertIsNone(self.observer.snapshot()["arm_reference"]["left"])
+                self.assertIsNotNone(self.aligned())
+        self.setUp()
+        self.series(clock, mutate=lambda _, i: .0001 * (i % 2))
+        self.assertIsNotNone(self.observer.snapshot()["arm_reference"]["left"])
+
+    @patch("bridge.ros.time.monotonic")
+    def test_motor_input_faults_clear_history_without_global_epoch_or_fallback(self, clock):
+        b = self.observer
+        for i, kw in enumerate((dict(pos=[]), dict(pos=[.1] * 6), dict(pos=[float("nan")] * 7),
+                                dict(pos=[True] * 7), dict(mode=True), dict(mode=1), dict(name="other"))):
+            self.series(clock, start=i * 100)
+            self.assertIsNotNone(b.snapshot()["arm_reference"]["left"])
+            self.motor((i * 100 + 90) * 10**6, **kw)
+            self.motor((i * 100 + 91) * 10**6)
+            self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+        self.series(clock, start=800)
+        b._receive_motor("left", SimpleNamespace(p_des=[0.] * 7, mode=0, name=""))
+        self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+        self.assertIsNotNone(self.aligned())
+        self.assertEqual(b._epoch, 0)
+
+    @patch("bridge.ros.time.monotonic")
+    def test_motor_reference_rejects_duplicate_rollback_gaps_and_unpaired_latest(self, clock):
+        for ms in (88, 87, 96, 140):
+            with self.subTest(ms=ms):
+                self.setUp()
+                self.series(clock)
+                self.motor(ms * 10**6)
+                self.assertIsNone(self.observer.snapshot()["arm_reference"]["left"])
+                self.assertIsNotNone(self.aligned())
+        self.setUp()
+        self.series(clock, count=6, interval=20)
+        self.assertIsNotNone(self.observer.snapshot()["arm_reference"]["left"])
+        self.series(clock, count=3, interval=5, start=135)
+        self.assertIsNone(self.observer.snapshot()["arm_reference"]["left"])
+
+    @patch("bridge.ros.time.monotonic")
+    def test_bursts_and_double_rate_interleaving_cannot_establish_stability(self, clock):
+        self.series(clock)
+        b = self.observer
+        b._history.pop("motor_left")
+        b._source_ns.pop("motor_left")
+        for i in range(18):
+            self.motor((5*i + 3) * 10**6)
+        self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+        self.setUp()
+        b = self.observer
+        b._motor_sources["left"] = ("synthetic",)
+        for i in range(40):
+            clock.return_value = 100 + i*.0025
+            if i % 2 == 0:
+                self.triple(i * 2_500_000)
+            self.motor(i * 2_500_000)
+        self.assertIsNone(b.snapshot()["arm_reference"]["left"])
+
+    def test_motor_publisher_whitelist_and_topology_changes(self):
+        b = self.observer
+        topic = "/motion_control/control_arm_left"
+        b._node = Mock()
+        b._motor_topics = {"left": topic}
+        publisher = lambda name, gid: SimpleNamespace(node_name=name, endpoint_gid=[gid],
+                                                      topic_type="hdas_msg/msg/MotorControl")
+        moca = publisher("moca_adapter", 1)
+        vr = publisher("vr_controller", 2)
+        unknown = publisher("unrecognized", 3)
+        wrong = publisher("moca_adapter", 4)
+        wrong.topic_type = "other/msg/MotorControl"
+        info = b._node.get_publishers_info_by_topic
+        for endpoints, valid in (([moca], True), ([vr, moca], True), ([moca, unknown], False),
+                                 ([moca, moca], False), ([moca, vr, vr], False),
+                                 ([vr], False), ([wrong], False), ([], False)):
+            info.return_value = endpoints
+            b._refresh_motor_sources()
+            self.assertEqual(bool(b._motor_sources.get("left")), valid)
+            info.assert_called_with(topic)
+        info.return_value = [moca]
+        b._refresh_motor_sources()
+        self.motor(0)
+        self.assertIn("motor_left", b._history)
+        info.return_value = [publisher("moca_adapter", 5)]
+        b._refresh_motor_sources()
+        self.assertNotIn("motor_left", b._history)
+        info.side_effect = RuntimeError
+        b._refresh_motor_sources()
+        self.assertFalse(b._motor_sources.get("left"))
+        self.assertEqual(b._epoch, 0)
+
+    def test_optional_motor_type_only_adds_observers_and_never_publishers(self):
+        b = self.observer
+        b._node = Mock()
+        with patch.dict(sys.modules, {"hdas_msg.msg": SimpleNamespace()}):
+            b._subscribe_references("read")
+        b._node.create_subscription.assert_not_called()
+        with patch.dict(sys.modules, {"hdas_msg.msg": SimpleNamespace(MotorControl=object)}):
+            b._node.create_subscription.side_effect = (OSError("no support"), Mock())
+            b._subscribe_references("read")
+        self.assertEqual(b._motor_topics, {"right": "/motion_control/control_arm_right"})
+        b._motor_sources["right"] = ("synthetic",)
+        callback = b._node.create_subscription.call_args.args[2]
+        callback(SimpleNamespace(mode=0, name="", p_des=[.1] * 7,
+                                 header=SimpleNamespace(stamp=SimpleNamespace(sec=42, nanosec=0))))
+        self.assertIn("motor_right", b._history)
+        self.assertNotIn("motor_left", b._history)
+        b._node.create_publisher.assert_not_called()
+        self.assertEqual(b._epoch, 0)
+
+    @patch("bridge.ros.time.monotonic")
+    def test_motor_reference_requires_latest_four_way_match_and_isolated_sides(self, clock):
+        b = self.observer
+        b._motor_sources["right"] = ("synthetic",)
+        self.series(clock)
+        for i in range(18):
+            clock.return_value = 100 + .005 * i
+            self.receive("arm_right", i * 5_000_000)
+            self.receive("ee_right", i * 5_000_000)
+            self.motor(i * 5_000_000 + 10_000_000, side="right")
+        self.assertEqual(self.aligned("left")["skew_ms"], 0.)
+        self.assertEqual(b.snapshot()["arm_reference"]["right"]["skew_ms"], 10.)
+        self.motor(95_000_001, side="right")
+        self.assertIsNone(b.snapshot()["arm_reference"]["right"])
+        self.assertIsNotNone(b.snapshot()["arm_reference"]["left"])
+        self.assertIsNotNone(self.aligned("right"))
+        self.assertEqual(b._epoch, 0)

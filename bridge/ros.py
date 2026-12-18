@@ -6,6 +6,8 @@ import threading
 import time
 from bisect import bisect_left
 from collections import deque
+from itertools import combinations
+from numbers import Real
 
 
 def _ros_numbers(values, count):
@@ -94,6 +96,48 @@ def _ros_align(history, side, now):
     return None
 
 
+def _ros_still(history, limit, point=False, motor=False):
+    """Require a continuous, multi-frame window in both source and receive time."""
+    end, received, _ = history[-1]
+    previous, arrival = end, received
+    values = []
+    for stamp, local, pos in reversed(history):
+        if previous - stamp > 30_000_000 or not 0 <= arrival - local <= .030:
+            return False
+        values.append(pos)
+        previous, arrival = stamp, local
+        if end - stamp >= 80_000_000:
+            break
+    if (len(values) < 4 or end - previous < 60_000_000 or received - arrival < .060 - 1e-9
+            or abs((end - previous) / 1e9 - (received - arrival)) > .025):
+        return False
+    # Two interleaved 200 Hz publishers may have distinct, increasing stamps.
+    # Reject apparent motor rates above 300 Hz even if the targets agree.
+    if motor and (len(values) - 1) * 1_000_000_000 > 300 * (end - previous):
+        return False
+    if point:
+        return all(math.dist(a, b) <= limit for a, b in combinations(values, 2))
+    return all(max(axis) - min(axis) <= limit for axis in zip(*values))
+
+
+def _ros_arm_reference(history, side, now):
+    # Unlike path monitoring, never substitute an older, better-aligned group
+    # for the latest command and feedback when choosing an initial reference.
+    streams = [history.get(k) for k in ("motor_" + side, "arm_" + side, "torso", "ee_" + side)]
+    if not all(streams):
+        return None
+    stamps = [s[-1][0] for s in streams]
+    span = max(stamps) - min(stamps)
+    age = now - min(s[-1][1] for s in streams)
+    if span > 10_000_000 or not 0 <= age < .05:
+        return None
+    motor, arm, torso, tip = streams
+    if (not _ros_still(motor, .0005, motor=True) or not _ros_still(arm, .0015)
+            or not _ros_still(torso, .0015) or not _ros_still(tip, .0003, point=True)):
+        return None
+    return dict(pos=list(motor[-1][2]), stamp=stamps[0] / 1e9, skew_ms=span / 1e6, age=age)
+
+
 def _ros_chassis(message):
     v = message.twist
     velocity = dict(zip(("vx", "vy", "wz"), _ros_numbers([v.linear.x, v.linear.y, v.angular.z], 3)))
@@ -133,6 +177,9 @@ class Bridge:
         self._frames = {}
         self._history = {}
         self._source_ns = {}
+        self._motor_topics = {}
+        self._motor_sources = {}
+        self._motor_checked = -math.inf
         self._epoch = 0
         self._epoch_reason = ""
         self._blocked_reason = ""
@@ -180,6 +227,7 @@ class Bridge:
             for key, msg_type in watched.items():
                 self._node.create_subscription(msg_type, "/motion_target/" + key,
                     lambda msg, k=key: self._observe(k, msg), watch_qos)
+            self._subscribe_references(watch_qos)
             self._executor.add_node(self._node)
             self._thread = threading.Thread(target=self._spin, name="ros-feedback", daemon=True)
             self._thread.start()
@@ -188,6 +236,63 @@ class Bridge:
             self._node.destroy_node()
             self._context.try_shutdown()
             raise
+
+    def _subscribe_references(self, qos):
+        # Optional observation only. This message type is never added to
+        # _commands, and there is no motor publisher in this bridge.
+        try:
+            from hdas_msg.msg import MotorControl
+        except (ImportError, OSError, RuntimeError):
+            return
+        for side in ("left", "right"):
+            topic = "/motion_control/control_arm_" + side
+            try:
+                self._node.create_subscription(MotorControl, topic,
+                    lambda msg, s=side: self._receive_motor(s, msg), qos)
+            except Exception:
+                # An unavailable optional type support library must not take
+                # down the independent feedback and emergency-stop paths.
+                continue
+            self._motor_topics[side] = topic
+
+    def _refresh_motor_sources(self):
+        # Humble passes only the message to Python callbacks. Graph GIDs let
+        # us invalidate history on topology changes, not identify a sample.
+        for side, topic in self._motor_topics.items():
+            sources = ()
+            try:
+                endpoints = self._node.get_publishers_info_by_topic(topic)
+                names = sorted(e.node_name for e in endpoints)
+                if (names in (["moca_adapter"], ["moca_adapter", "vr_controller"])
+                        and all(e.topic_type == "hdas_msg/msg/MotorControl" for e in endpoints)):
+                    sources = tuple(sorted((e.node_name, tuple(e.endpoint_gid)) for e in endpoints))
+            except Exception:
+                sources = ()
+            with self._lock:
+                if self._motor_sources.get(side) != sources:
+                    self._history.pop("motor_" + side, None)
+                    self._motor_sources[side] = sources
+
+    def _receive_motor(self, side, message):
+        key = "motor_" + side
+        try:
+            stamp = _ros_source_ns(message)
+            if (type(message.mode) is not int or message.mode != 0 or message.name != ""
+                    or len(message.p_des) != 7
+                    or not all(isinstance(q, Real) and not isinstance(q, bool) for q in message.p_des)):
+                raise ValueError
+            pos = tuple(_ros_numbers(message.p_des, 7))
+        except (AttributeError, TypeError, OverflowError, ValueError):
+            stamp = None
+        with self._lock:
+            if (not self._motor_sources.get(side) or stamp is None
+                    or stamp <= self._source_ns.get(key, 0)):
+                self._history.pop(key, None)
+                return
+            self._source_ns[key] = stamp
+            if key not in self._history:
+                self._history[key] = deque(maxlen=24)
+            self._history[key].append((stamp, time.monotonic(), pos))
 
     def _spin(self):
         try:
@@ -262,6 +367,9 @@ class Bridge:
     def _check_graph(self):
         from rclpy.qos import QoSCompatibility, qos_check_compatible
         now = time.monotonic()
+        if now - self._motor_checked >= .05:
+            self._refresh_motor_sources()
+            self._motor_checked = now
         if now - self._graph_checked >= 0.2:
             def matched(key, cls):
                 topic = "/motion_target/" + key
@@ -311,8 +419,9 @@ class Bridge:
         # Pair only this snapshot's records, outside the ROS callback lock.
         # Neither history nor aligned poses enter the desktop telemetry payload.
         aligned = {side: _ros_align(history, side, now) for side in ("left", "right")}
+        references = {side: _ros_arm_reference(history, side, now) for side in ("left", "right")}
         return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "epoch_reason": epoch_reason, "frames": frames,
-                "aligned": aligned, "reason": reason, "data": data}
+                "aligned": aligned, "arm_reference": references, "reason": reason, "data": data}
 
     def open(self):
         from rclpy.qos_event import PublisherEventCallbacks
