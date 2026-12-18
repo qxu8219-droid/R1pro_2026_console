@@ -90,6 +90,7 @@ class RobotSession {
     let mismatch = false
     this.client.once('ready', () => {
       if (this.closed) return
+      this.client.setNoDelay(true)
       this.send({type:'event', level:'info', message:'SSH 已连接，正在读取本体反馈'})
       this.client.exec(commandFor('guard'), (err, stream) => {
         if (this.closed) return stream?.end()

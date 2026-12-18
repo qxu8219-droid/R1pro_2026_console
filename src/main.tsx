@@ -218,6 +218,7 @@ function App(){
       if(config){setHost(config.host);setUsername(config.username)}
     }).catch(()=>report('读取设备配置失败'))
     let feedbackTimer:number|undefined
+    let lastNeutralReply=-Infinity
     const remove=window.robot?.listen(msg=>{
       if(demo.current)return
       if(msg.type==='closed'){
@@ -238,6 +239,13 @@ function App(){
         if(latest.current===msg){
           clearTimeout(feedbackTimer)
           if(armed.current)feedbackTimer=window.setTimeout(checkFeedback,PAUSE_AFTER_MS)
+          // A fresh status need not wait for the next timer tick to be acknowledged.
+          // Only an operator input or its hold timer can send a nonzero direction.
+          if(armed.current&&requested.current&&foreground()&&!paused.current&&!held.current.id&&
+             !msg.reason&&msg.data.ros.online&&msg.data.state.control_paused===false){
+            pulse()
+            lastNeutralReply=performance.now()
+          }
         }
       }else{
         const request=waiting.current
@@ -273,7 +281,7 @@ function App(){
     window.addEventListener('pagehide',leave)
     const timer=setInterval(()=>{
       checkFeedback()
-      if(armed.current)pulse()
+      if(armed.current&&(demo.current||held.current.id||performance.now()-lastNeutralReply>=80))pulse()
     },80)
     return ()=>{
       clearInterval(timer);clearTimeout(feedbackTimer);remove?.()

@@ -235,6 +235,14 @@ async function main(){
     }
     await click('距离步进')
     await click('中速')
+    // The first reply to fresh idle telemetry must not wait another 80 ms.
+    assert.ok(await page.evaluate(()=>{
+      const f=window.fixture, n=f.commands.length
+      f.send()
+      f.repeatStatus()
+      const sent=f.commands.slice(n)
+      return sent.length===1&&sent[0].op==='pulse'&&sent[0].dir==='stop'&&sent[0].stamp===f.status.stamp
+    }),'acknowledge a new idle frame immediately and exactly once')
     // A new action with an old local sample must never be sent or retried.
     // A fresh update before the telemetry watchdog can preserve the session.
     await page.evaluate(()=>{window.fixture.send();window.fixture.pause()})
@@ -551,6 +559,11 @@ async function main(){
     await page.keyboard.down('w')
     const beforeLeaving=await forwards()
     assert.ok(beforeLeaving>0)
+    assert.equal(await page.evaluate(()=>{
+      const f=window.fixture,n=f.commands.length
+      f.send()
+      return f.commands.length-n
+    }),0,'status arrivals must not repeat or override a held direction')
     await click('设备诊断')
     assert.equal(await calls('pause'),3)
     const onDiagnostics=await calls('pulse')
