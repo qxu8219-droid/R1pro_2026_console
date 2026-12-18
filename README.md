@@ -2,7 +2,7 @@
 
 适配星海图 R1 Pro 2026 的独立桌面控制台。本版仅经离线验证。**控制台不提供自动停控。失焦、切页和断开连接都不能用来停车。真机运动和物理制动尚未验收。** 使用前请阅读[操作卡](docs/操作卡.md)。
 
-[第二版 v1.1.0](docs/releases/v1.1.0.md) · [首版 v1.0](docs/releases/v1.0.md) · [操作卡](docs/操作卡.md) · [开发与发布规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+[v2.0.0 发布说明](docs/releases/v2.0.0.md) · [第二版 v1.1.0](docs/releases/v1.1.0.md) · [首版 v1.0](docs/releases/v1.0.md) · [操作卡](docs/操作卡.md) · [开发与发布规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
 ![R1 Console 离线模拟界面](docs/simulator.png)
 
@@ -14,18 +14,18 @@
 
 | 系统 | 文件 | 打开方式 |
 | --- | --- | --- |
-| Ubuntu x86_64 | `R1-Console-1.1.0-linux-amd64.deb` | 用系统软件安装器打开，安装后从应用菜单打开 R1 Console |
-| Ubuntu x86_64 | `R1-Console-1.1.0-linux-x86_64.AppImage` | 保留执行权限后直接打开，需系统支持 FUSE |
-| Windows x64 | `R1-Console-1.1.0-win-x64.zip` | 完整解压后运行 `R1 Console.exe`，保留同级文件 |
-| macOS · Apple 芯片 | `R1-Console-1.1.0-mac-arm64.zip` | 解压后打开 `R1 Console.app` |
-| macOS · Intel | `R1-Console-1.1.0-mac-x64.zip` | 同上 |
+| Ubuntu x86_64 | `R1-Console-2.0.0-linux-amd64.deb` | 用系统软件安装器打开，安装后从应用菜单打开 R1 Console |
+| Ubuntu x86_64 | `R1-Console-2.0.0-linux-x86_64.AppImage` | 保留执行权限后直接打开，需系统支持 FUSE |
+| Windows x64 | `R1-Console-2.0.0-win-x64.zip` | 完整解压后运行 `R1 Console.exe`，保留同级文件 |
+| macOS · Apple 芯片 | `R1-Console-2.0.0-mac-arm64.zip` | 解压后打开 `R1 Console.app` |
+| macOS · Intel | `R1-Console-2.0.0-mac-x64.zip` | 同上 |
 
 以上是团队内部构建的文件名。Windows 和 macOS 本轮尚未在目标系统验收。跨平台构建未使用团队签名证书，未完成 Apple 公证，系统策略可能阻止运行。正式分发前请在对应平台构建、签名、验收，核对校验值。不要关闭系统安全防护。
 
 若 Ubuntu 不支持 FUSE 挂载，可以在 AppImage 文件所在目录使用解包运行模式。
 
 ```bash
-APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-1.1.0-linux-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-2.0.0-linux-x86_64.AppImage
 ```
 
 ## 配置设备
