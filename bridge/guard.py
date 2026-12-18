@@ -232,6 +232,14 @@ class Jog:
                 return True
         return False
 
+    def joint_drift(self, pos):
+        for q, initial, (lo, hi) in zip(pos, self.rest_joints, self.limits):
+            delta = q - initial
+            if (abs(delta) > .0015 or (delta < 0 and -delta >= q-lo)
+                    or (delta > 0 and delta >= hi-q)):
+                return True
+        return False
+
     def check_path(self, point, sample, now):
         mm = self.fields["mm"]
         label = f"{'左' if self.side == 'left' else '右'}臂 {self.fields['axis'].upper()}{mm:+d} mm"
@@ -304,9 +312,9 @@ class Jog:
         if elapsed >= .20 and hold_error > math.radians(.3):
             raise Rejected(f"保持后关节偏离固定目标 · 最大偏差 {math.degrees(hold_error):.3f}° > 0.300°")
         point = ee_position(sample, self.side) if pair is not None else None
-        drifting = self.settle_frames is not None and separation(pos, self.rest_joints) > .0015
+        drifting = self.settle_frames is not None and self.joint_drift(pos)
         if pair is not None and self.settle_frames is not None:
-            drifting = (drifting or separation(pair["pos"], self.rest_joints) > .0015
+            drifting = (drifting or self.joint_drift(pair["pos"])
                         or math.dist(point, self.rest_point) > .0005
                         or math.dist(pair["point"], self.rest_point) > .0005
                         or self.axial_drift(distances))
@@ -481,6 +489,7 @@ class Guard:
         self.brake_requested = False
         self.brake_monitor = None
         self.braked_stamp = 0
+        self.drive_stamp = 0
         self.epoch = None
 
     def stop(self):
@@ -534,6 +543,8 @@ class Guard:
             raise Rejected(sample.get("epoch_reason") or "遥控模式、故障状态或控制权发生变化")
         if self.enabled and now >= self.pulse_deadline:
             raise Rejected(f"控制心跳已过期（距上次 {1000*(now-self.last_pulse):.0f} ms）")
+        if self.lock is not None:
+            self.check_joint_limits(sample)
         if (self.jog or self.grip) and not stationary(sample["data"]["feedback"]):
             raise Rejected("底盘未静止，已停止上肢动作")
         ages = sample["data"]["ros"]["feedback_age_s"]
@@ -597,6 +608,17 @@ class Guard:
                        hdas=sample["hdas"], sdk=self.sdk, stamp=self.serial,
                        reason=reason, enabled=self.enabled))
 
+    def check_joint_limits(self, sample):
+        fb = sample["data"]["feedback"]
+        for arm in LIMITS:
+            limits = arm_limits(arm, self.ik.limits)
+            if not all(lo <= q <= hi for q, (lo, hi) in zip(fb["arm_" + arm]["pos"], limits)):
+                raise Rejected("机械臂反馈超出关节限位")
+        bounds = self.ik.limits.get("torso")
+        if bounds is not None and (len(bounds) != 4 or not all(
+                lo <= q <= hi for q, (lo, hi) in zip(sample["torso"], bounds))):
+            raise Rejected("躯干反馈超出关节限位")
+
     def check_plan_start(self, sample, side, start, torso, ee_start, requested, expires):
         # Take a new snapshot after IK, and use the same test on the exact
         # snapshot passed to the control loop before retaining an idle lease.
@@ -613,14 +635,6 @@ class Guard:
             label = "末端" if ee_start is not None else "机械臂"
             raise Rejected(f"{label}请求超时（求解与复核 {(end-requested)*1000:.2f} ms）")
         fb = sample["data"]["feedback"]
-        for arm in LIMITS:
-            limits = arm_limits(arm, self.ik.limits)
-            if not all(lo <= q <= hi for q, (lo, hi) in zip(fb["arm_" + arm]["pos"], limits)):
-                raise Rejected("机械臂反馈超出关节限位")
-        bounds = self.ik.limits.get("torso")
-        if bounds is not None and (len(bounds) != 4 or not all(
-                lo <= q <= hi for q, (lo, hi) in zip(sample["torso"], bounds))):
-            raise Rejected("躯干反馈超出关节限位")
         if (separation(start, fb["arm_" + side]["pos"]) > .0015
                 or separation(torso, sample["torso"]) > .0015
                 or (ee_start is not None and math.dist(ee_start, ee_position(sample, side)) > .0005)):
@@ -700,8 +714,11 @@ class Guard:
             return
         if not self.enabled:
             raise Rejected("控制未启用")
-        if (op == "step" or (op == "pulse" and cmd.get("dir") != "stop")) and stamp <= self.braked_stamp:
-            raise Rejected("底盘指令早于停稳确认")
+        if op in ("pulse", "step"):
+            if op == "step" or cmd.get("dir") != "stop":
+                if stamp <= self.braked_stamp or stamp < self.drive_stamp:
+                    raise Rejected("底盘指令早于停稳确认或新的控制指令")
+            self.drive_stamp = max(self.drive_stamp, stamp)
         if op == "pulse":
             direction, speed = cmd.get("dir"), cmd.get("speed")
             if (not number(speed) or speed not in TURN_SPEED

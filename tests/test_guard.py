@@ -412,6 +412,30 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
         self.assertIn("停稳", self.out[-1]["message"])
 
+    def test_slow_motion_toward_joint_limit_does_not_unlock_hold(self):
+        fb = self.b.fb["arm_left"]
+        fb["pos"][1] = guard.LIMITS["left"][1][0] + .00225
+        self.arm()
+        self.command("jog", arm="left", joint=2, delta=1)
+        for _ in range(100):
+            self.pulse()
+            if self.guard.jog.hold_pose is not None:
+                break
+        fb["vel"][1] = -.006
+        for _ in range(18):
+            fb["pos"][1] -= .000126
+            self.pulse()
+            self.assertNotIn("arm_jog",self.guard.completed)
+        self.assert_released()
+        self.assertIn("限位",self.out[-1]["message"])
+
+    def test_actual_limit_violation_is_detected_even_while_idle(self):
+        self.arm()
+        self.b.fb["arm_right"]["pos"][1] = guard.LIMITS["right"][1][1] + .001
+        self.pulse()
+        self.assert_released()
+        self.assertIn("限位",self.out[-1]["message"])
+
     def test_jog_interruption_rejects_implausible_hold_target(self):
         self.arm()
         self.command("jog", arm="left", joint=1, delta=1)
@@ -1676,6 +1700,18 @@ class GuardTests(unittest.TestCase):
         self.b.advance(.021)
         self.guard.tick([dict(op="pulse", stamp=self.guard.serial, dir="forward", speed=.03),
                          dict(op="pulse", stamp=self.guard.braked_stamp, dir="right", speed=.03)])
+        self.assertNotIn(("drive", 0, -.03, 0), self.b.sent[n:])
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
+    def test_older_post_brake_stamp_cannot_override_newer_direction(self):
+        n = self.parked_after_step()
+        previous = self.guard.serial
+        for _ in range(6):
+            self.pulse()
+        self.assertGreater(self.guard.serial,previous)
+        self.b.advance(.021)
+        self.guard.tick([dict(op="pulse", stamp=self.guard.serial, dir="forward", speed=.03),
+                         dict(op="pulse", stamp=previous, dir="right", speed=.03)])
         self.assertNotIn(("drive", 0, -.03, 0), self.b.sent[n:])
         self.assertNotIn(("brake", False), self.b.sent[n:])
 
