@@ -25,6 +25,13 @@ def time_law(u):
     return scale if u <= .5 else 1 - scale
 
 
+def ee_position(feedback, side):
+    pose = feedback.get("ee_" + side, {})
+    if pose.get("frame") == "base_link" and vector(pose.get("pos"), 3):
+        return list(pose["pos"])
+    return None
+
+
 class Jog:
     """Synchronized joint trajectory for a single axis and a solved end pose."""
     def __init__(self, side, start, target, limits, fields, now, path=None, ee_start=None):
@@ -69,12 +76,14 @@ class Jog:
                 self.fields["traveled_deg"] = math.degrees(pos[j] - self.start[j])
         else:
             # Measured displacement is telemetry; progress follows the command.
-            self.fields["displacement_mm"] = self.fields["mm"] * self.progress
-            point = fb.get("ee_" + self.side, {}).get("pos")
+            point = ee_position(fb, self.side)
             if self.ee_start is not None and point is not None:
                 delta = [(x - x0) * 1000 for x, x0 in zip(point, self.ee_start)]
                 self.fields["displacement_mm"] = delta[self.axis]
                 self.fields["lateral_mm"] = math.hypot(*(d for i, d in enumerate(delta) if i != self.axis))
+            else:
+                self.fields.pop("displacement_mm", None)
+                self.fields.pop("lateral_mm", None)
         return self.elapsed >= self.duration + HOLD_S
 
 
@@ -188,9 +197,8 @@ class Guard:
         if self.flight is not None and not self.flight.done():
             raise Rejected("上次求解尚未结束，本次不排队")
         # The IK solver runs off the control thread; its result starts the job later.
-        point = fb.get("ee_" + side, {}).get("pos")
-        self.pending_ee = dict(side=side, start=start, limits=limits, ee_start=list(point) if vector(point, 3) else None,
-                               fields=dict(arm=side, axis=axis, mm=mm, speed_mm_s=speed, displacement_mm=0., lateral_mm=0.))
+        self.pending_ee = dict(side=side, start=start, limits=limits, ee_start=ee_position(fb, side),
+                               fields=dict(arm=side, axis=axis, mm=mm, speed_mm_s=speed))
         self.flight = self.executor.submit(self.ik.plan, side, start.copy(), axis, mm, list(torso), limits.copy())
 
     def launch_ee(self, now):

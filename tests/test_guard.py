@@ -245,6 +245,31 @@ class GuardTests(unittest.TestCase):
         self.assertEqual([m[1] for m in b.sent if m[0] == "arm"], ["right", "right"])
         self.assertIsNone(g.pending_ee)
 
+    def test_end_effector_displacement_only_uses_base_link_measurements(self):
+        for origin in (None, "other", "base_link"):
+            with self.subTest(origin=origin):
+                b, _, g, _ = make()
+                g.ik.plan.return_value = FakePath([0.] * 7, [.01] * 7)
+                if origin is None:
+                    del b.fb["ee_left"]
+                else:
+                    b.fb["ee_left"]["frame"] = origin
+                g.tick([dict(op="arm"), dict(op="ee", arm="left", axis="x", mm=5, speed_mm_s=15)])
+                b.fb["ee_left"] = dict(pos=[.002, .003, 0.], frame="base_link")
+                b.advance(.02)
+                g.tick()
+                self.assertTrue(g.enabled)
+                self.assertGreater(g.jog.progress, 0.)
+                fields = g.jog.fields
+                if origin == "base_link":
+                    self.assertEqual(fields["displacement_mm"], 2.)
+                    self.assertEqual(fields["lateral_mm"], 3.)
+                    b.fb["ee_left"]["frame"] = "other"
+                    b.advance(.02)
+                    g.tick()
+                self.assertNotIn("displacement_mm", fields)
+                self.assertNotIn("lateral_mm", fields)
+
     def test_unsolvable_end_effector_request_is_reported_without_revoking_control(self):
         ik = Mock(reason="", limits={"left": [(-1., 1.)] * 7})
         ik.plan.side_effect = IKPlanRejected("末端目标不可达或求解未收敛")
