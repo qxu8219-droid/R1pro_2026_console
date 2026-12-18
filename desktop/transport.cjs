@@ -13,7 +13,7 @@ function fingerprint(key) {
 }
 function validateCommand(c) {
   if (!c || typeof c !== 'object') return false
-  if (c.op === 'stop') return true
+  if (c.op === 'stop' || c.op === 'pause') return true
   if (!Number.isSafeInteger(c.stamp) || c.stamp < 0) return false
   if (c.op === 'arm') return true
   if (c.op === 'pulse') return directions.includes(c.dir) && [0.03, 0.06, 0.1].includes(c.speed)
@@ -66,8 +66,9 @@ function parseModel(bytes) {
 }
 
 class RobotSession {
-  constructor(send, done, trustedPin) {
+  constructor(send, done, trustedPin, isForeground = () => true) {
     this.trustedPin = trustedPin
+    this.isForeground = isForeground
     this.send = send
     this.done = done
     this.client = new Client()
@@ -75,6 +76,10 @@ class RobotSession {
     this.stamp = -1
     this.stopStamp = null
     this.arming = false
+    this.pausing = false
+    this.neutralStamp = null
+    this.resuming = false
+    this.motionFloor = -1
   }
   start({host, username, password}) {
     if (!validPin(this.trustedPin)) return this.close('请先配置有效的 robot.json 并重启应用')
@@ -103,11 +108,9 @@ class RobotSession {
               const msg = JSON.parse(line)
               if (msg.type === 'status') {
                 if (!Number.isSafeInteger(msg.stamp) || !msg.data?.ros || !msg.data?.feedback) throw Error()
-                this.stamp = msg.stamp
-                this.enabled = msg.enabled
-                if (msg.enabled) this.arming = false
-                if (!msg.enabled && msg.data.state?.mode === 'disarmed' &&
-                    this.stopStamp !== null && msg.stamp > this.stopStamp) this.stopStamp = null
+                if (msg.stamp <= this.stamp) continue
+                this.#observeStatus(msg)
+                if (this.closed) return
                 this.watch(1500)
               } else if (msg.type !== 'event') continue
               this.send(msg)
@@ -132,29 +135,71 @@ class RobotSession {
     clearTimeout(this.timer)
     this.timer = setTimeout(() => this.close('连接或状态反馈超时，已关闭会话'), ms)
   }
+  #observeStatus({stamp, enabled, data:{state}}) {
+    if (enabled && !this.enabled) this.motionFloor = stamp
+    this.enabled = enabled
+    this.stamp = stamp
+    if (enabled) this.arming = false
+    if (!enabled && state?.mode === 'disarmed') {
+      this.stopStamp = null
+      this.pausing = this.resuming = false
+      this.neutralStamp = null
+      return
+    }
+    if (!enabled || this.stopStamp !== null) return
+    if (state?.control_paused === true) {
+      this.pausing = true
+      this.neutralStamp = this.isForeground() ? stamp : null
+      // Acknowledge only this parked status. Never synthesize a control pulse.
+      this.#transmit({op:'park_ack',stamp})
+    } else if (state?.control_paused === false && this.resuming && this.isForeground()) {
+      this.pausing = this.resuming = false
+      this.neutralStamp = null
+      this.motionFloor = stamp
+    }
+  }
   write(cmd) {
     if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return false
+    if (cmd.op === 'pause' && this.arming) cmd = {op:'stop'}
     if (cmd.op === 'stop') {
       // Electron and the renderer can observe the same focus/keyboard event.
       // Drop queued movement until the guard confirms release.
       if (this.stopStamp === this.stamp) return false
       this.stopStamp = this.stamp
       this.arming = false
-    } else {
-      if (this.stopStamp !== null) return false
-      if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300) {
-        const label = {ee:'末端',jog:'关节',step:'底盘步进',grip:'夹爪'}[cmd.op]
-        if (this.enabled && label && cmd.stamp < this.stamp-300) {
-          this.send({type:'event', level:'warn', code:'plan_rejected', op:cmd.op, stamp:cmd.stamp,
-            message:label+'请求未执行，所用反馈已过期，指令未发送'})
-        }
-        return false
-      }
-      if (cmd.op === 'arm') {
-        if (this.modelBusy) return false
-        this.arming = true
-      }
+      return this.#transmit({op:'stop'})
     }
+    if (this.stopStamp !== null) return false
+    if (cmd.op === 'pause') {
+      if (!this.enabled) return false
+      this.neutralStamp = null
+      if (this.pausing && !this.resuming) return false
+      this.pausing = true
+      this.resuming = false
+      return this.#transmit({op:'pause'})
+    }
+    if (!this.isForeground() || cmd.stamp < this.motionFloor) return false
+    if (cmd.op !== 'arm' && !this.enabled) return false
+    if (this.pausing) {
+      if (cmd.op !== 'pulse' || cmd.dir !== 'stop' || cmd.stamp !== this.neutralStamp) return false
+      this.resuming = true
+    }
+    if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300) {
+      const label = {ee:'末端',jog:'关节',step:'底盘步进',grip:'夹爪'}[cmd.op]
+      if (this.enabled && label && cmd.stamp < this.stamp-300) {
+        this.send({type:'event', level:'warn', code:'plan_rejected', op:cmd.op, stamp:cmd.stamp,
+          message:label+'请求未执行，所用反馈已过期，指令未发送'})
+      }
+      return false
+    }
+    if (cmd.op === 'arm') {
+      if (this.modelBusy || this.enabled || this.arming) return false
+      this.arming = true
+    }
+    return this.#transmit(cmd)
+  }
+  #transmit(cmd) {
+    if (this.closed || !this.stream?.writable) return false
     if (!this.stream.write(JSON.stringify(cmd)+'\n')) {
       this.close('遥控通道拥堵，已断开')
       return false

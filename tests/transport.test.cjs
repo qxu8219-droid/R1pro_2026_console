@@ -14,6 +14,179 @@ function sourceFor(name) {
   return name==='guard' ? inflateSync(payload) : payload
 }
 
+function parkedFixture(t) {
+  const {PassThrough}=require('node:stream')
+  const stream=new PassThrough(), sent=[], events=[]
+  stream.stderr=new PassThrough()
+  stream.write=b=>!!sent.push(JSON.parse(b))
+  stream.end=b=>{if(b)stream.write(b)}
+  let foreground=true
+  const s=new RobotSession(msg=>events.push(msg),()=>{},fingerprint(Buffer.from('fake')),()=>foreground)
+  s.client.connect=()=>{}
+  s.client.exec=(_cmd,cb)=>cb(null,stream)
+  s.start({host:'192.0.2.2',username:'test',password:'fake'})
+  s.client.emit('ready')
+  t.after(()=>clearTimeout(s.timer))
+  function status(stamp, paused, enabled=true) {
+    stream.emit('data',JSON.stringify({type:'status',stamp,enabled,data:{
+      feedback:{},ros:{},state:{mode:enabled?'armed':'disarmed',control_paused:paused}
+    }})+'\n')
+  }
+  return {s,status,sent,events,focus:value=>{foreground=value}}
+}
+
+test('A pause blocks queued work through a fresh foreground zero and confirmed resumption',t=>{
+  const {s,status,sent,focus}=parkedFixture(t)
+  const pulse=(stamp,dir='stop')=>s.write({op:'pulse',stamp,dir,speed:.03})
+  status(10,false)
+  assert.ok(pulse(10,'forward'))
+  focus(false)
+  assert.ok(s.write({op:'pause'}))
+  assert.equal(s.write({op:'pause'}),false)
+  status(11,false) // In-flight frame predating the pause.
+  assert.equal(pulse(11),false)
+  status(12,true)
+  status(12,true)
+  status(9,true)
+  assert.equal(pulse(12),false)
+  assert.deepEqual(sent.slice(1),[{op:'pause'},{op:'park_ack',stamp:12}])
+  focus(true)
+  assert.equal(pulse(12),false,'background status cannot resume a newly focused window')
+  status(13,true)
+  assert.equal(pulse(12),false)
+  assert.equal(pulse(13,'forward'),false)
+  assert.equal(s.write({op:'step',dir:'left',mm:40,speed:.03,stamp:13}),false)
+  assert.equal(s.write({op:'arm',stamp:13}),false)
+  assert.ok(pulse(13))
+  assert.equal(pulse(13,'forward'),false)
+  status(14,true)
+  assert.ok(pulse(14))
+  status(15,false)
+  assert.equal(pulse(14,'forward'),false,'old movement cannot cross the resume barrier')
+  assert.equal(s.write({op:'ee',arm:'right',axis:'z',mm:5,stamp:14}),false)
+  assert.ok(pulse(15,'forward'))
+  assert.deepEqual(sent.filter(c=>c.op==='park_ack').map(c=>c.stamp),[12,13,14])
+  assert.deepEqual(sent.filter(c=>c.op==='pulse').map(c=>c.dir),['forward','stop','stop','forward'])
+})
+
+test('A second pause cancels a pending resume, and stop supersedes every pause',t=>{
+  const {s,status,sent,focus}=parkedFixture(t)
+  const zero=stamp=>s.write({op:'pulse',stamp,dir:'stop',speed:.03})
+  status(200,false)
+  status(210,true)
+  assert.equal(validateCommand({op:'park_ack',stamp:210}),false)
+  assert.equal(s.write({op:'park_ack',stamp:210}),false)
+  assert.ok(zero(210))
+  focus(false)
+  assert.ok(s.write({op:'pause'}),'new loss of focus must cancel an in-flight resume')
+  status(220,false)
+  focus(true)
+  assert.equal(zero(220),false)
+  status(230,true)
+  focus(false)
+  assert.ok(s.write({op:'stop'}))
+  assert.equal(s.write({op:'pause'}),false)
+  status(240,true)
+  focus(true)
+  assert.equal(zero(240),false)
+  assert.deepEqual(sent.map(c=>c.op),['park_ack','pulse','pause','park_ack','stop'])
+  status(250,false,false)
+  assert.equal(zero(240),false)
+  assert.ok(s.write({op:'arm',stamp:250}))
+})
+
+test('Pause during arming cancels the lease, and disconnect while paused always stops',t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {s,status,sent,focus}=parkedFixture(t)
+  status(30,false,false)
+  assert.ok(s.write({op:'arm',stamp:30}))
+  focus(false)
+  assert.ok(s.write({op:'pause'}))
+  assert.deepEqual(sent.map(c=>c.op),['arm','stop'])
+  status(31,false,false)
+  assert.equal(s.write({op:'arm',stamp:31}),false)
+  focus(true)
+  assert.ok(s.write({op:'arm',stamp:31}))
+  status(32,false)
+  assert.ok(s.write({op:'pause'}))
+  status(33,true)
+  s.close()
+  assert.deepEqual(sent.map(c=>c.op),['arm','stop','arm','pause','park_ack','stop'])
+})
+
+test('Main-process focus and lock gates never issue a resume or forward background motion',async t=>{
+  // Run main.cjs against in-memory event emitters, without Electron, SSH or any device files.
+  const {EventEmitter}=require('node:events')
+  const {PassThrough}=require('node:stream')
+  const {runInNewContext}=require('node:vm')
+  const app=new EventEmitter(), ipcMain=new EventEmitter(), powerMonitor=new EventEmitter()
+  const wc=new EventEmitter(), stream=new PassThrough(), events=[], sent=[]
+  const noop=()=>{}
+  Object.assign(app,{whenReady:async()=>{},isPackaged:true,getPath:()=>'/unused'})
+  ipcMain.handle=noop
+  powerMonitor.getSystemIdleState=()=> 'active'
+  Object.assign(wc,{mainFrame:{},session:{setPermissionRequestHandler:noop},setWindowOpenHandler:noop,
+    isDestroyed:()=>false,send:(_,event)=>events.push(event)})
+  const win=Object.assign(new EventEmitter(),{webContents:wc,loadFile:noop,isDestroyed:()=>false,
+    isFocused:()=>true,isVisible:()=>true,isMinimized:()=>false})
+  const electron={app,ipcMain,powerMonitor,Menu:{setApplicationMenu:noop},BrowserWindow:class{constructor(){return win}}}
+  stream.stderr=new PassThrough()
+  stream.write=bytes=>!!sent.push(JSON.parse(bytes))
+  let session
+  class OfflineSession extends RobotSession {
+    constructor(...args){
+      super(...args)
+      session=this
+      this.client.connect=()=>this.client.emit('ready')
+      this.client.exec=(_cmd,cb)=>cb(null,stream)
+    }
+  }
+  const modules={electron,'node:path':path,'./transport.cjs':{RobotSession:OfflineSession},
+    './config.cjs':{loadRobotConfig:()=>({pin:fingerprint(Buffer.from('fake'))})}}
+  runInNewContext(fs.readFileSync(path.join(__dirname,'../desktop/main.cjs'),'utf8'),
+    {require:name=>modules[name],process:{platform:'linux'},__dirname})
+  await new Promise(resolve=>setImmediate(resolve))
+  const ipc=(name,data)=>ipcMain.emit(name,{sender:wc,senderFrame:wc.mainFrame},data)
+  ipc('connect',{host:'192.0.2.2',username:'test',password:'fake'})
+  t.after(()=>clearTimeout(session.timer))
+  const status=(stamp,control_paused,enabled=true)=>stream.emit('data',JSON.stringify({
+    type:'status',stamp,enabled,data:{feedback:{},ros:{},state:{mode:enabled?'armed':'disarmed',control_paused}}
+  })+'\n')
+  const drive=stamp=>ipc('command',{op:'pulse',stamp,dir:'forward',speed:.03})
+  const neutral=stamp=>ipc('command',{op:'pulse',stamp,dir:'stop',speed:.03})
+  status(1,false,false)
+  ipc('command',{op:'arm',stamp:1})
+  win.emit('blur')
+  assert.equal(events.at(-1).code,'native_stop')
+  status(2,false,false)
+  ipc('command',{op:'arm',stamp:2})
+  status(3,false)
+  powerMonitor.emit('lock-screen')
+  win.emit('hide')
+  win.emit('minimize')
+  assert.equal(events.at(-1).code,'native_pause')
+  status(4,true)
+  drive(4)
+  neutral(4)
+  powerMonitor.emit('unlock-screen')
+  neutral(4)
+  assert.deepEqual(sent.map(c=>c.op),['arm','stop','arm','pause','park_ack'])
+  status(5,true)
+  neutral(5)
+  drive(5)
+  status(6,false)
+  drive(5)
+  drive(6)
+  assert.deepEqual(sent.slice(-3).map(c=>c.dir||c.op),['park_ack','stop','forward'])
+  powerMonitor.getSystemIdleState=()=> 'locked'
+  drive(6)
+  status(7,false)
+  assert.equal(sent.at(-1).op,'pause')
+  wc.emit('before-input-event',{}, {type:'keyDown',key:'Escape'})
+  assert.equal(sent.at(-1).op,'stop')
+  assert.equal(sent.filter(c=>c.dir==='forward').length,1)
+})
+
 test('Only allow the configured input levels and joint numbers', () => {
   assert.equal(validateCommand({op:'stop'}),true)
   for(const dir of ['left','right','forward','back','turn_left','turn_right','stop']){
