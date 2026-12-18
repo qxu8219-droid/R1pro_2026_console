@@ -2,11 +2,24 @@
 import json
 import math
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock, patch
 
 from bridge import guard
 from bridge.step import DistanceStep
 from bridge.kinematics import IKPlanRejected, CartesianPath
+
+
+class InlinePlanner:
+    """Complete planning within a deterministic fake tick unless a test overrides it."""
+    def submit(self, function, *args):
+        future = Future()
+        try:
+            future.set_result(function(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
 
 
 class FakeROS:
@@ -39,6 +52,7 @@ class FakeROS:
                 self.frames[key] += 1
 
     def snapshot(self):
+        self.sample["captured_at"] = self.now
         if not getattr(self, "fixed_reference", False):
             self.sample["arm_reference"] = {
                 side: dict(pos=self.fb["arm_"+side]["pos"].copy(), stamp=self.now, skew_ms=2., age=.005)
@@ -113,7 +127,7 @@ class GuardTests(unittest.TestCase):
 
     def create_guard(self, model, sdk):
         return guard.Guard(self.b, model, sdk, self.out.append, lambda: self.b.now,
-                           self.b.advance, self.lock)
+                           self.b.advance, self.lock, executor=InlinePlanner())
 
     def command(self, op, **fields):
         stamp = next(m["stamp"] for m in reversed(self.out) if m["type"] == "status")
@@ -1512,8 +1526,7 @@ class GuardTests(unittest.TestCase):
         deadline = self.guard.pulse_deadline
 
         def timed_out(*args):
-            self.b.advance(.013)
-            raise IKPlanRejected("末端求解超时（实测 13 ms）")
+            raise IKPlanRejected("末端求解超时（实测 101 ms）")
 
         self.ik.solve.side_effect = timed_out
         self.command("ee", arm="left", axis="x", mm=5)
@@ -1522,7 +1535,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.guard.pulse_deadline, deadline)
         self.assertEqual(self.out[-1].get("code"), "plan_rejected")
         self.assertEqual(self.out[-1]["level"], "warn")
-        self.assertIn("13 ms", self.out[-1]["message"])
+        self.assertIn("101 ms", self.out[-1]["message"])
         self.assertFalse(any(m[0] == "arm" or m == ("brake", True) for m in self.b.sent))
         self.pulse()
         self.assertIsNone(self.guard.jog)
@@ -1652,10 +1665,251 @@ class GuardTests(unittest.TestCase):
         self.assert_released()
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
-    def test_late_ik_answer_is_discarded(self):
+    def test_observed_request_times_do_not_trigger_stop(self):
+        for delay in (.01258, .02030, .030):
+            with self.subTest(delay=delay):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.ik.solve.side_effect = lambda *_: self.b.advance(delay) or [0.02] * 7
+                self.command("ee", arm="left", axis="z", mm=5)
+                self.pulse()
+                self.assertTrue(self.guard.enabled)
+                self.assertTrue(self.guard.jog.commanded)
+                self.assertNotIn(("brake", True),self.b.sent)
+
+    def delayed_request(self):
         self.arm()
-        self.ik.solve.side_effect = lambda *_: self.b.advance(0.03) or [0.02] * 7
-        self.command("ee", arm="right", axis="y", mm=20)
+        result = Future()
+        result.set_running_or_notify_cancel()
+        self.guard.executor = Mock()
+        self.guard.executor.submit.return_value = result
+        self.command("ee", arm="right", axis="y", mm=5)
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["status"], "planning")
+        self.assertTrue(self.out[-1]["data"]["ee_step"]["active"])
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+        return result
+
+    def test_request_deadline_includes_review_and_never_replays_a_late_result(self):
+        future = self.delayed_request()
+        for _ in range(9):
+            self.b.advance(.02)
+            self.command("pulse", dir="stop",speed=.03)
+        self.b.advance(.0201)
+        deadline = self.guard.pulse_deadline
+        self.guard.tick()
+        self.assert_plan_refused("ee")
+        self.assertIn("200 ms",self.out[-1]["message"])
+        self.assertEqual(self.guard.pulse_deadline,deadline)
+        self.command("ee",arm="right",axis="y",mm=5)
+        self.assert_plan_refused("ee")
+        self.guard.executor.submit.assert_called_once()
+        future.set_result(Mock())
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_valid_worker_result_within_prepare_budget_starts_once(self):
+        future = self.delayed_request()
+        for _ in range(4):
+            self.pulse()
+        operation, *args = self.guard.executor.submit.call_args.args
+        future.set_result(operation(*args))
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.pending_ee)
+        self.assertTrue(self.guard.jog.commanded)
+        self.assertEqual([m[2] for m in self.b.sent if m[0]=="arm"], [[0.]*7])
+        self.assertEqual(sum("开始末端位移" in m.get("message","") for m in self.out),1)
+        self.assertEqual(self.ik.solve.call_count,1)
+        for _ in range(7):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertGreater(self.guard.jog.command_fraction,0.)
+
+    def test_prepare_timeout_on_first_frame_cannot_start_late(self):
+        future = self.delayed_request()
+        for _ in range(9):
+            self.b.advance(.02)
+            self.command("pulse",dir="stop",speed=.03)
+        operation, *args = self.guard.executor.submit.call_args.args
+        future.set_result(operation(*args))
+        self.b.advance(.015)
+        self.guard.tick()  # result ready at 195 ms, first publication is not due yet
+        self.b.advance(.006)
+        self.guard.tick()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+        self.assertTrue(any(m.get("code")=="plan_rejected" and "200 ms" in m["message"] for m in self.out))
+        self.assertFalse(any("开始末端位移" in m.get("message","") for m in self.out))
+
+    def test_pending_plan_does_not_suspend_heartbeat_or_refresh_itself(self):
+        self.arm()
+        for _ in range(15):
+            self.b.advance(.02)
+            self.guard.tick()
+        pending = Future()
+        self.guard.executor = Mock()
+        self.guard.executor.submit.return_value = pending
+        self.command("ee",arm="left",axis="z",mm=5)
+        for _ in range(3):
+            self.b.advance(.02)
+            self.guard.tick()
+        self.assert_released()
+        self.assertIn("心跳",self.out[-1]["message"])
+        self.assertTrue(pending.cancelled())
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_wait_for_zero_output_and_fresh_stationary_feedback_before_ik(self):
+        self.arm()
+        self.pulse("forward")
+        self.b.advance(.021)
+        stamp = self.guard.serial
+        self.guard.tick([dict(op="pulse",stamp=stamp,dir="stop",speed=.03),
+                         dict(op="ee",stamp=stamp,arm="left",axis="z",mm=5)])
+        self.assert_plan_refused("ee")
+        self.ik.solve.assert_not_called()
+        self.assertEqual([m for m in self.b.sent if m[0]=="drive"][-1],("drive",0.,0.,0.))
+        self.pulse()
+        self.command("ee",arm="left",axis="z",mm=5)
+        self.assertIsNotNone(self.guard.jog)
+
+    def test_delayed_graph_check_is_included_in_first_frame_freshness(self):
+        self.arm()
+        self.b.fixed_reference = True
+        self.b.sample["arm_reference"]["right"]["age"] = .040
+        self.command("ee",arm="right",axis="y",mm=5)
+        self.b.ready = lambda: self.b.advance(.018) or True
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+        self.assertTrue(any(m.get("code")=="plan_rejected" for m in self.out))
+
+    def test_final_check_delay_counts_against_request_budget(self):
+        future = self.delayed_request()
+        for _ in range(8):
+            self.pulse()
+        operation, *args = self.guard.executor.submit.call_args.args
+        future.set_result(operation(*args))
+        self.b.advance(.029)
+        read = guard.holding_reference
+        def delayed(*args):
+            ref = read(*args)
+            if self.guard.jog:
+                self.b.advance(.006)
+            return ref
+        with patch.object(guard, "holding_reference", delayed):
+            self.guard.tick()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_repeated_chassis_source_after_stop_cannot_start_planning(self):
+        self.b.fb["chassis"]["stamp_s"] = 10.
+        self.arm()
+        self.pulse("forward")
+        self.pulse()
+        self.pulse()
+        self.command("ee",arm="left",axis="z",mm=5)
+        self.assert_plan_refused("ee")
+        self.ik.solve.assert_not_called()
+        self.b.fb["chassis"]["stamp_s"] += .04
+        self.command("ee",arm="left",axis="z",mm=5)
+        self.assertIsNotNone(self.guard.jog)
+
+    def test_late_plan_cannot_hide_pose_or_feedback_faults(self):
+        self.delayed_request()
+        for _ in range(9):
+            self.pulse()
+        self.b.fb["arm_right"]["pos"][0] = .003
+        self.pulse()
+        self.assert_released()
+        self.assertFalse(any(m.get("code")=="plan_rejected" for m in self.out))
+
+    def test_transient_arm_motion_invalidates_the_pending_plan(self):
+        future = self.delayed_request()
+        self.b.fb["arm_right"]["pos"][0] += .006
+        self.pulse()
+        self.b.fb["arm_right"]["pos"][0] -= .006
+        self.assert_released()
+        future.set_result(Mock())
+        self.guard.tick()
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_stale_chassis_is_checked_before_requesting_ik(self):
+        self.arm()
+        self.b.ros["feedback_age_s"]["chassis"] = .31
+        self.command("ee",arm="right",axis="z",mm=5)
+        self.ik.plan.assert_not_called()
+        self.assert_released()
+
+    def test_known_solver_fault_cannot_be_hidden_by_prepare_timeout(self):
+        future = self.delayed_request()
+        for _ in range(9):
+            self.pulse()
+        future.set_exception(ValueError("末端求解数值异常"))
+        self.pulse()
+        self.assert_released()
+        self.assertIn("数值异常",self.out[-1]["message"])
+
+    def test_result_at_total_budget_is_discarded_without_releasing_session(self):
+        future = self.delayed_request()
+        requested = self.b.now
+        for _ in range(9):
+            self.pulse()
+        operation, *args = self.guard.executor.submit.call_args.args
+        future.set_result(operation(*args))
+        self.b.advance(requested+.2-self.b.now)
+        self.guard.tick()
+        self.assert_plan_refused("ee")
+        self.assertIn("200 ms",self.out[-1]["message"])
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_actual_worker_keeps_zero_output_and_stop_immediate(self):
+        self.arm()
+        started, resume = Event(), Event()
+        def paused(*args):
+            started.set()
+            if not resume.wait(2):
+                raise RuntimeError("control loop blocked")
+            return [.02]*7
+        self.ik.solve.side_effect = paused
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            self.guard.executor = worker
+            try:
+                self.command("ee", arm="right", axis="y", mm=20)
+                self.assertTrue(started.wait(1.))
+                for _ in range(5):
+                    self.pulse()
+                self.assertGreaterEqual(self.b.sent.count(("drive",0.,0.,0.)),6)
+                self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+                self.command("stop")
+                self.assert_released()
+            finally:
+                resume.set()
+        self.guard.tick()
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_motion_in_progress_still_has_a_twenty_ms_frame_budget(self):
+        self.arm()
+        self.command("ee",arm="right",axis="z",mm=5)
+        self.pulse()
+        self.ik.tip_position.side_effect = lambda *_: self.b.advance(.021) or [0.]*3
+        self.pulse()
+        self.assert_released()
+        self.assertIn("末端复核超时",self.out[-1]["message"])
+
+    def test_new_heartbeat_must_not_extend_pending_request_stamp(self):
+        self.arm()
+        original = self.guard.serial
+        for _ in range(22):
+            self.b.advance(.02)
+            self.command("pulse",dir="stop",speed=.03)
+        self.command("ee",arm="right",axis="y",mm=5,stamp=original)
+        self.pulse()
         self.assert_released()
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 

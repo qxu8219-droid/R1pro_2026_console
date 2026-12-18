@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bridge import guard
-from test_guard import FakeROS
+from test_guard import FakeROS, InlinePlanner
 from test_kinematics import START, fixture, load, np
 
 
@@ -19,7 +19,8 @@ class ContinuityTests(unittest.TestCase):
             with self.subTest(axis=axis, mm=mm, period=period):
                 b, events = FakeROS(), []
                 with patch.object(guard, "ArmKinematics", return_value=ik):
-                    g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda:b.now, b.advance, Mock())
+                    g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda:b.now, b.advance, Mock(),
+                                    executor=InlinePlanner())
                 b.fb["arm_left"]["pos"] = q.copy()
                 origin = ik.tip_position("left", q, b.sample["torso"])
                 b.fb["ee_left"]["pos"] = origin.copy()
@@ -49,7 +50,8 @@ class ContinuityTests(unittest.TestCase):
         for side in ("left", "right"):
             b, events = FakeROS(), []
             with patch.object(guard, "ArmKinematics", return_value=ik):
-                g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda: b.now, b.advance, Mock())
+                g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda: b.now, b.advance, Mock(),
+                                executor=InlinePlanner())
             b.fixed_reference = True
             b.sample["torso"] = [.12, .27, -.38, .51]
             q = START.copy()

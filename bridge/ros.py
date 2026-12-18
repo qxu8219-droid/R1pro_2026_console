@@ -421,7 +421,7 @@ class Bridge:
         aligned = {side: _ros_align(history, side, now) for side in ("left", "right")}
         references = {side: _ros_arm_reference(history, side, now) for side in ("left", "right")}
         return {"mode": mode, "hdas": hdas, "torso": torso, "epoch": epoch, "epoch_reason": epoch_reason, "frames": frames,
-                "aligned": aligned, "arm_reference": references, "reason": reason, "data": data}
+                "aligned": aligned, "arm_reference": references, "captured_at": now, "reason": reason, "data": data}
 
     def open(self):
         from rclpy.qos_event import PublisherEventCallbacks

@@ -1,5 +1,7 @@
 """ROS 2 controls. The SSH launcher prepends the transport and motion modules."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 import math
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ if __package__:
 
 
 PERIOD = 0.02
+EE_PREPARE_S = .200  # From a new idle request through its first stationary setpoint.
 STATUS_PERIOD = 0.10
 MAX_STAMP_AGE = 0.45
 MAX_PULSE_AGE = 0.35
@@ -39,6 +42,19 @@ JOG_JERK = 2.5    # rad/s³
 
 class Rejected(Exception):
     """Fail closed on invalid input, stale telemetry, or conflicting control."""
+
+
+class PendingEE(NamedTuple):
+    request: dict
+    basis: tuple
+    reference: dict
+    limits: list
+    fields: dict
+
+
+def prepare_timeout(elapsed):
+    return (f"末端规划超时（求解与复核 {elapsed*1000:.2f} ms，"
+            f"限时 {EE_PREPARE_S*1000:.0f} ms）")
 
 
 def number(value):
@@ -189,7 +205,7 @@ def holding_reference(sample, side, limits, planned=None):
 class Jog:
     """Synchronized joint trajectory for both a single axis and a solved end pose."""
     def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None, ik=None,
-                 path=None, reference=None, request_stamp=None):
+                 path=None, reference=None, request_stamp=None, requested=None, expires=None):
         if not vector(target, 7):
             raise Rejected("机械臂目标无效")
         for q, goal, (lo, hi) in zip(start, target, limits):
@@ -203,6 +219,7 @@ class Jog:
         self.side, self.torso, self.limits = side, torso, limits
         self.start, self.target, self.last = start, target, start
         self.path, self.reference, self.request_stamp = path, reference, request_stamp
+        self.requested, self.expires = requested, expires
         self.offset = [b - a for a, b in zip(start, target)]
         self.started = self.last_tick = now
         self.elapsed = self.progress = 0.0
@@ -450,15 +467,8 @@ class Jog:
         notices = []
         if self.axis_goal is not None:
             distances, ahead, notices = self.check_path(ee_position(sample, self.side), sample, now)
-            # Never send an extra point if the numerical check stalled after
-            # the guard validated this tick, even if the earlier sample was good.
-            end = clock()
-            ages = sample["data"]["ros"]["feedback_age_s"]
-            oldest = max(sample["aligned"][self.side]["age"], ages["torso"],
-                         ages["ee_" + self.side], ages["arm_" + self.side])
-            if end >= deadline or end - now > PERIOD or oldest + end - now >= .10:
-                raise Rejected("末端复核超时，已放弃本帧目标")
             pair = sample["aligned"][self.side]
+            ref_error = None
             if not self.commanded:
                 reason = readiness(sample, False)
                 if reason:
@@ -466,8 +476,29 @@ class Jog:
                 if (separation(sample["torso"], self.torso) > .0015
                         or math.dist(ee_position(sample, self.side), self.ee_start) > .0005):
                     raise Rejected("末端起步前姿态发生变化")
-                ref = holding_reference(sample, self.side, self.limits, self.reference)
-                if ref["age"] + (end-now) >= .05:
+                try:
+                    ref = holding_reference(sample, self.side, self.limits, self.reference)
+                except IKPlanRejected as exc:
+                    ref_error = exc
+            # Account for time spent in graph checks, FK and final reference
+            # validation. The live watchdog always precedes a local refusal.
+            ages = sample["data"]["ros"]["feedback_age_s"]
+            oldest = max(pair["age"], ages["torso"], ages["chassis"],
+                         ages["ee_" + self.side], ages["arm_" + self.side])
+            end = clock()
+            sample_delay = end - sample.get("captured_at", now)
+            if end >= deadline or sample_delay < 0 or oldest + sample_delay >= .10:
+                raise Rejected("末端复核超时，已放弃本帧目标")
+            if self.commanded and end - now > PERIOD:
+                raise Rejected("末端复核超时，已放弃本帧目标")
+            if not self.commanded:
+                if end >= self.expires:
+                    raise Rejected("末端原始指令在首帧前已过期")
+                if end >= self.requested + EE_PREPARE_S:
+                    raise IKPlanRejected(prepare_timeout(end-self.requested))
+                if ref_error is not None:
+                    raise ref_error
+                if ref["age"] + sample_delay >= .05:
                     raise IKPlanRejected("首帧保持目标已过期")
             close = (close and all(abs(value - abs(self.fields["mm"])) <= self.tolerance for value in distances)
                      and separation(pair["pos"], self.target) < math.radians(.3))
@@ -483,6 +514,9 @@ class Jog:
         self.commanded = True
         self.last = pose
         if initial and self.path is not None:
+            index = max(range(7), key=lambda i: abs(self.offset[i]))
+            send(event("info", f"开始末端位移 · 目标关节变化最大为 J{index+1} "
+                       f"{math.degrees(self.offset[index]):+.2f}°，规划 {self.duration:.2f} s"))
             x, y, z = self.path.reference_delta_mm
             send(event("info", f"末端首帧沿用保持目标 · 保持参考相对实测 X {x:+.2f}、Y {y:+.2f}、Z {z:+.2f} mm"))
         # Emit only after all safety checks and the publication succeeded.
@@ -540,12 +574,16 @@ class Jog:
 
 class Guard:
     def __init__(self, bridge, model, sdk, send=emit, clock=time.monotonic,
-                 sleep=time.sleep, lock=acquire_lock):
+                 sleep=time.sleep, lock=acquire_lock, executor=None):
         self.bridge, self.sdk, self.send = bridge, sdk, send
         self.clock, self.sleep, self.acquire = clock, sleep, lock
         self.block = ("机器人型号未经确认" if model != "R1PRO" else
                       "SDK 版本未经确认" if sdk != "2.4.0" else "")
         self.ik = ArmKinematics()
+        self.executor = executor if executor is not None else ThreadPoolExecutor(max_workers=1)
+        self.pending_ee = self.ik_flight = None
+        self.last_drive_stop = -math.inf
+        self.stop_source = None
         self.lock = self.jog = self.grip = self.step = None
         self.completed = {}
         self.enabled = self.exiting = False
@@ -562,6 +600,11 @@ class Guard:
     def stop(self):
         self.stamps.clear()
         self.next_report = 0
+        self.pending_ee = None
+        if self.ik_flight is not None:
+            # A running calculation can finish, but can never publish or
+            # attach itself to a new control session.
+            self.ik_flight.cancel()
         if self.lock is None:
             return
         failed = False
@@ -589,6 +632,8 @@ class Guard:
             self.jog = self.grip = self.step = self.epoch = None
             self.completed.clear()
             self.velocity = ZERO
+            self.last_drive_stop = -math.inf
+            self.stop_source = None
             self.brake_requested = False
             self.brake_monitor = None
             try:
@@ -612,11 +657,15 @@ class Guard:
             raise Rejected(f"控制心跳已过期（距上次 {1000*(now-self.last_pulse):.0f} ms）")
         if self.lock is not None:
             self.check_joint_limits(sample)
-        if (self.jog or self.grip) and not stationary(sample["data"]["feedback"]):
+        if (self.jog or self.grip or self.pending_ee) and not stationary(sample["data"]["feedback"]):
             raise Rejected("底盘未静止，已停止上肢动作")
         ages = sample["data"]["ros"]["feedback_age_s"]
-        if (self.step or self.brake_requested) and ages["chassis"] >= 0.10:
+        if (self.step or self.brake_requested or self.pending_ee) and ages["chassis"] >= 0.10:
             raise Rejected("底盘速度反馈过期")
+        if self.pending_ee:
+            side, start, torso, point, _, _ = self.pending_ee.basis
+            self.check_arm(sample, side)
+            self.check_stationary_origin(sample, side, start, torso, point)
         if self.brake_requested and not self.step and not stationary(sample["data"]["feedback"]):
             raise Rejected("已请求制动的底盘再次移动")
         if self.jog:
@@ -653,6 +702,9 @@ class Guard:
         motions = {key: dict(active=False, status="idle", progress=0.)
                    for key in ("step", "arm_jog", "ee_step")}
         motions.update(self.completed)
+        if self.pending_ee:
+            motions["ee_step"] = dict(active=True, status="planning", progress=0.,
+                                      **self.pending_ee.fields)
         if self.jog:
             phase = "holding" if self.jog.hold_pose is not None else "running"
             motions[self.jog.key] = dict(active=True, status=phase, progress=self.jog.progress,
@@ -687,27 +739,60 @@ class Guard:
                 lo <= q <= hi for q, (lo, hi) in zip(sample["torso"], bounds))):
             raise Rejected("躯干反馈超出关节限位")
 
-    def check_plan_start(self, sample, side, start, torso, ee_start, requested, expires):
-        # Take a new snapshot after IK, and use the same test on the exact
-        # snapshot passed to the control loop before retaining an idle lease.
-        self.verify(sample, self.clock())
+    @staticmethod
+    def check_stationary_origin(sample, side, start, torso, ee_start):
         reason = readiness(sample, False)
         if reason:
             raise Rejected(reason)
-        self.check_arm(sample, side)
-        if ee_start is not None:
-            matched_tip(sample, side, self.ik, at_rest=True)
-        end = self.clock()
-        self.verify(sample, end)
-        if end - requested > PERIOD or end >= expires:
-            label = "末端" if ee_start is not None else "机械臂"
-            raise Rejected(f"{label}请求超时（求解与复核 {(end-requested)*1000:.2f} ms）")
         fb = sample["data"]["feedback"]
         if (separation(start, fb["arm_" + side]["pos"]) > .0015
                 or separation(torso, sample["torso"]) > .0015
                 or (ee_start is not None and math.dist(ee_start, ee_position(sample, side)) > .0005)):
             raise Rejected("规划期间机器人姿态发生变化")
+
+    def check_plan_start(self, sample, side, start, torso, ee_start, requested, expires):
+        # Take a new snapshot after IK, and use the same test on the exact
+        # snapshot passed to the control loop before retaining an idle lease.
+        self.verify(sample, self.clock())
+        self.check_stationary_origin(sample, side, start, torso, ee_start)
+        self.check_arm(sample, side)
+        if ee_start is not None:
+            matched_tip(sample, side, self.ik, at_rest=True)
+        end = self.clock()
+        self.verify(sample, end)
+        if end >= expires:
+            raise Rejected("规划期间原始指令已过期")
+        if ee_start is None and end - requested > PERIOD:
+            raise Rejected("机械臂请求复核超时")
         return end
+
+    def poll_ee(self, sample):
+        pending = self.pending_ee
+        cmd, basis, reference, limits, fields = pending
+        side, start, torso, ee_start, requested, expires = basis
+        future = self.ik_flight
+        now = self.clock()
+        if not future.done() and now < min(requested + EE_PREPARE_S, expires):
+            return
+        # All robot I/O and final decisions stay on the guard thread.
+        # Re-check safety first, even when we already know the answer is late.
+        end = self.check_plan_start(sample, *basis)
+        self.pending_ee = None
+        self.next_report = 0
+        if not future.done():
+            future.cancel()
+            return prepare_timeout(end-requested), basis
+        try:
+            path = future.result(timeout=0)
+            if end >= requested + EE_PREPARE_S:
+                return prepare_timeout(end-requested), basis
+            holding_reference(sample, side, limits, reference)
+        except IKPlanRejected as exc:
+            return str(exc), basis
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+        self.jog = Jog(side, start, path.target, limits, torso, end, fields, ee_start, self.ik,
+                       path, reference, cmd["stamp"], requested, expires)
 
     def start_jog(self, cmd, sample, now, expires):
         side = cmd["arm"]
@@ -719,7 +804,6 @@ class Guard:
         limits = arm_limits(side, self.ik.limits)
         if not all(lo <= q <= hi for q, (lo, hi) in zip(start, limits)):
             raise Rejected("机械臂反馈超出关节限位")
-        ee_start = path = reference = None
         if cmd["op"] == "jog":
             joint, delta = cmd.get("joint"), cmd.get("delta")
             if (type(joint) is not int or not 1 <= joint <= 7
@@ -731,6 +815,8 @@ class Guard:
             if not lo <= target[joint - 1] <= hi:
                 return f"J{joint} 目标超出限位", (side, start, torso, None, now, expires)
             fields = dict(arm=side, joint=joint, delta_deg=delta)
+            self.jog = Jog(side, start, target, limits, torso, now, fields)
+            self.send(event("info", "开始关节步进"))
         else:
             axis, mm = cmd.get("axis"), cmd.get("mm")
             if axis not in ("x", "y", "z") or type(mm) is not int or not 1 <= abs(mm) <= 20:
@@ -739,29 +825,26 @@ class Guard:
                 return self.ik.reason, (side, start, torso, None, now, expires)
             ee_start = ee_position(sample, side)
             matched_tip(sample, side, self.ik, at_rest=True)
-            refused = None
+            basis = (side, start, torso, ee_start, now, expires)
+            received = sample.get("captured_at", now) - sample["data"]["ros"]["feedback_age_s"]["chassis"]
+            source = sample["data"]["feedback"]["chassis"].get("stamp_s")
+            if now - received >= .10:
+                raise Rejected("底盘速度反馈过期")
+            if (received <= self.last_drive_stop or (self.stop_source is not None and
+                    (not number(source) or source <= self.stop_source))):
+                return "请等待底盘零速指令后的新反馈", basis
+            if self.ik_flight is not None and not self.ik_flight.done():
+                return "上次求解尚未结束，本次不排队", basis
             try:
                 reference = holding_reference(sample, side, limits)
-                path = self.ik.plan(side, start.copy(), axis, mm, torso.copy(), reference["pos"], limits)
-                target = path.target
-            except IKPlanRejected as exc:
-                refused = str(exc)
-            except ValueError as exc:
-                raise Rejected(str(exc)) from exc
-            basis = (side, start, torso, ee_start, now, expires)
-            after = self.bridge.snapshot()
-            end = self.check_plan_start(after, *basis)
-            if refused is not None:
-                # No command for this target has been issued. Never auto-retry.
-                return refused, basis
-            try:
-                holding_reference(after, side, limits, reference)
             except IKPlanRejected as exc:
                 return str(exc), basis
             fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0., lateral_mm=0.)
-            now = end
-        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik,
-                       path, reference, cmd["stamp"])
+            self.pending_ee = PendingEE(cmd.copy(), basis, reference, limits, fields)
+            self.ik_flight = self.executor.submit(self.ik.plan, side, start.copy(), axis, mm,
+                                                  torso.copy(), reference["pos"].copy(), limits.copy())
+            if self.ik_flight.done():
+                return self.poll_ee(self.bridge.snapshot())
 
     def command(self, cmd, sample, now):
         if not isinstance(cmd, dict):
@@ -800,7 +883,7 @@ class Guard:
             if (not number(speed) or speed not in TURN_SPEED
                     or not isinstance(direction, str) or direction not in DIRECTIONS):
                 raise Rejected("无效的底盘指令")
-            if direction != "stop" and (self.jog or self.grip or self.step):
+            if direction != "stop" and (self.jog or self.grip or self.step or self.pending_ee):
                 raise Rejected("不能同时执行手动移动和步进动作")
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
@@ -808,7 +891,7 @@ class Guard:
             self.pulse_deadline = min(now + MAX_PULSE_AGE, issued[0] + MAX_STAMP_AGE)
             return
         fb = sample["data"]["feedback"]
-        if self.velocity != ZERO or self.step or self.jog or self.grip or not stationary(fb):
+        if self.velocity != ZERO or self.step or self.jog or self.grip or self.pending_ee or not stationary(fb):
             raise Rejected("请等待上一次动作结束，且底盘静止")
         self.completed.clear()
         self.next_report = 0
@@ -828,15 +911,7 @@ class Guard:
         if side not in ("left", "right"):
             raise Rejected("无效的机械臂或夹爪指令")
         if op in ("jog", "ee"):
-            refusal = self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
-            if refusal is not None:
-                return refusal
-            message = "开始关节步进"
-            if op == "ee":
-                index = max(range(7), key=lambda i: abs(self.jog.offset[i]))
-                message = (f"开始末端位移 · 目标关节变化最大为 J{index+1} "
-                           f"{math.degrees(self.jog.offset[index]):+.2f}°，规划 {self.jog.duration:.2f} s")
-            self.send(event("info", message))
+            return self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
         elif op == "grip" and type(delta) is int and abs(delta) in (2, 5, 10):
             pos = fb["gripper_" + side]["pos"]
             if not -1 <= pos <= 101:
@@ -904,6 +979,11 @@ class Guard:
                 notice = (f"{self.step.warning} · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
                           "已请求零速和制动，等待停稳")
         self.bridge.drive(*velocity)
+        if any(velocity):
+            self.last_drive_stop = math.inf
+        elif self.last_drive_stop == math.inf:
+            self.last_drive_stop = self.clock()
+            self.stop_source = sample["data"]["feedback"]["chassis"].get("stamp_s")
         if now >= self.next_brake or (self.step and self.brake_requested):
             self.bridge.brake(self.brake_requested)
             self.next_brake = now + 0.1
@@ -980,6 +1060,12 @@ class Guard:
                     refusal = (cmd, *result)
             if commands:
                 sample = self.bridge.snapshot()
+            if self.pending_ee:
+                request = self.pending_ee.request
+                result = self.poll_ee(sample)
+                if result is not None:
+                    refusal = (request, *result)
+                    sample = self.bridge.snapshot()
             if refusal is not None:
                 request, message, basis = refusal
                 self.check_plan_start(sample, *basis)
@@ -1025,8 +1111,8 @@ def run(guard):
 
 def main():
     # The ROS callbacks and the IK solver share this dedicated interpreter.
-    # Shorten GIL handoff delays without changing the 12 ms planning deadline
-    # or the independent motion loop and heartbeat watchdogs.
+    # Keep the worker responsive without changing the independent control
+    # loop or heartbeat watchdogs.
     sys.setswitchinterval(min(sys.getswitchinterval(), .0005))
     os.set_blocking(1, False)
     bridge = Bridge()
@@ -1041,6 +1127,7 @@ def main():
     except Exception:
         emit(event("error", "机器人 ROS 接口或数据连接异常，控制已中断"))
     finally:
+        guard.executor.shutdown(wait=False, cancel_futures=True)
         bridge.shutdown()
 
 

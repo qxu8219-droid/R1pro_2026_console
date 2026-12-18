@@ -10,6 +10,7 @@ if __package__:
 _IK_LEVER = .30  # metres per radian, for both Jacobian and residual
 _IK_MARGIN = math.radians(.5)
 _IK_SOFT_LIMIT = math.radians(15)
+IK_TIMEOUT_S = .100
 
 
 class IKPlanRejected(ValueError):
@@ -18,8 +19,8 @@ class IKPlanRejected(ValueError):
 
 def _ik_check_time(started):
     now = time.monotonic()
-    if now >= started + .012:
-        raise IKPlanRejected(f"末端求解超时（实测 {(now - started) * 1000:.2f} ms，限时 12 ms）")
+    if now >= started + IK_TIMEOUT_S:
+        raise IKPlanRejected(f"末端求解超时（实测 {(now - started) * 1000:.2f} ms，限时 {IK_TIMEOUT_S*1000:.0f} ms）")
 
 
 def _ik_vector(text):

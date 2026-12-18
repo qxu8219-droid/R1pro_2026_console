@@ -165,7 +165,7 @@ class SolveTests(unittest.TestCase):
         clock = 10.
         def advance():
             nonlocal clock
-            clock += .001
+            clock += .005
             return clock
         with patch("bridge.kinematics.time.monotonic", side_effect=advance):
             with self.assertRaisesRegex(IKPlanRejected, "超时"):
@@ -309,9 +309,16 @@ class SolveTests(unittest.TestCase):
                 self.solver.solve("left", START, "x", 1)
             self.assertEqual(fk.call_count, 8)
 
+    def test_observed_solver_delay_and_under_budget_result_are_accepted(self):
+        for delay in (.01258, .0999):
+            with self.subTest(delay=delay), patch("bridge.kinematics.time.monotonic",
+                    side_effect=[0.] + [delay]*100):
+                path = self.solver.plan("left",START,"x",5,[0.]*4,START,self.solver.limits["left"])
+                self.assertEqual(path.command(0),START)
+
     def test_no_late_result_on_scheduler_stall(self):
-        with patch("bridge.kinematics.time.monotonic", side_effect=[0., .01234]):
-            with self.assertRaisesRegex(IKPlanRejected, r"超时.*12\.34 ms"):
+        with patch("bridge.kinematics.time.monotonic", side_effect=[0., .10034]):
+            with self.assertRaisesRegex(IKPlanRejected, r"超时.*100\.34 ms.*100 ms"):
                 self.solver.solve("left", START, "x", 1)
 
     def test_late_svd_refuses_even_a_converged_result(self):
@@ -320,11 +327,11 @@ class SolveTests(unittest.TestCase):
             def delayed(*args, **kwargs):
                 result = svd(*args, **kwargs)
                 if call.call_count == 2:
-                    clock.return_value = .012
+                    clock.return_value = .100
                 return result
 
             with patch.object(np.linalg, "svd", side_effect=delayed) as call:
-                with self.assertRaisesRegex(IKPlanRejected, r"超时.*12\.00 ms"):
+                with self.assertRaisesRegex(IKPlanRejected, r"超时.*100\.00 ms"):
                     self.solver.solve("left", START, "x", 1)
 
 
