@@ -597,7 +597,7 @@ class Guard:
                        hdas=sample["hdas"], sdk=self.sdk, stamp=self.serial,
                        reason=reason, enabled=self.enabled))
 
-    def check_ee_start(self, sample, side, start, torso, ee_start, requested, expires):
+    def check_plan_start(self, sample, side, start, torso, ee_start, requested, expires):
         # Take a new snapshot after IK, and use the same test on the exact
         # snapshot passed to the control loop before retaining an idle lease.
         self.verify(sample, self.clock())
@@ -605,11 +605,13 @@ class Guard:
         if reason:
             raise Rejected(reason)
         self.check_arm(sample, side)
-        matched_tip(sample, side, self.ik, at_rest=True)
+        if ee_start is not None:
+            matched_tip(sample, side, self.ik, at_rest=True)
         end = self.clock()
         self.verify(sample, end)
         if end - requested > PERIOD or end >= expires:
-            raise Rejected(f"末端请求超时（求解与复核 {(end-requested)*1000:.2f} ms）")
+            label = "末端" if ee_start is not None else "机械臂"
+            raise Rejected(f"{label}请求超时（求解与复核 {(end-requested)*1000:.2f} ms）")
         fb = sample["data"]["feedback"]
         for arm in LIMITS:
             limits = arm_limits(arm, self.ik.limits)
@@ -621,8 +623,8 @@ class Guard:
             raise Rejected("躯干反馈超出关节限位")
         if (separation(start, fb["arm_" + side]["pos"]) > .0015
                 or separation(torso, sample["torso"]) > .0015
-                or math.dist(ee_start, ee_position(sample, side)) > .0005):
-            raise Rejected("末端求解期间机器人姿态发生变化")
+                or (ee_start is not None and math.dist(ee_start, ee_position(sample, side)) > .0005)):
+            raise Rejected("规划期间机器人姿态发生变化")
         return end
 
     def start_jog(self, cmd, sample, now, expires):
@@ -643,13 +645,16 @@ class Guard:
                 raise Rejected("关节步进超出允许范围")
             target = start.copy()
             target[joint - 1] += math.radians(delta)
+            lo, hi = limits[joint - 1]
+            if not lo <= target[joint - 1] <= hi:
+                return f"J{joint} 目标超出限位", (side, start, torso, None, now, expires)
             fields = dict(arm=side, joint=joint, delta_deg=delta)
         else:
             axis, mm = cmd.get("axis"), cmd.get("mm")
             if axis not in ("x", "y", "z") or type(mm) is not int or not 1 <= abs(mm) <= 20:
                 raise Rejected("末端步进参数无效")
             if self.ik.reason:
-                raise Rejected(self.ik.reason)
+                return self.ik.reason, (side, start, torso, None, now, expires)
             ee_start = ee_position(sample, side)
             matched_tip(sample, side, self.ik, at_rest=True)
             refused = None
@@ -660,7 +665,7 @@ class Guard:
             except ValueError as exc:
                 raise Rejected(str(exc)) from exc
             basis = (side, start, torso, ee_start, now, expires)
-            end = self.check_ee_start(self.bridge.snapshot(), *basis)
+            end = self.check_plan_start(self.bridge.snapshot(), *basis)
             if refused is not None:
                 # No command for this target has been issued. Never auto-retry.
                 return refused, basis
@@ -851,21 +856,29 @@ class Guard:
             sample = self.bridge.snapshot()
             refusal = None
             for cmd in commands:
-                refusal = self.command(cmd, sample, self.clock())
                 if refusal is not None:
-                    break  # Discard any batched follow-up. run() prioritizes stop.
+                    # Never queue a replacement motion. An independent idle
+                    # heartbeat must still pass the usual lease/epoch checks.
+                    if isinstance(cmd, dict) and cmd.get("op") == "pulse" and cmd.get("dir") == "stop":
+                        self.command(cmd, sample, self.clock())
+                    continue
+                result = self.command(cmd, sample, self.clock())
+                if result is not None:
+                    refusal = (cmd, *result)
             if commands:
                 sample = self.bridge.snapshot()
             if refusal is not None:
-                message, basis = refusal
-                self.check_ee_start(sample, *basis)
+                request, message, basis = refusal
+                self.check_plan_start(sample, *basis)
             if self.lock:
                 self.control(sample)
             if self.clock() >= self.next_report:
                 self.report(sample, self.clock())
             if refusal is not None:
+                label = "关节" if request["op"] == "jog" else "末端"
                 self.send(dict(type="event", level="warn", code="plan_rejected",
-                               message=f"末端请求未执行 · {message}"))
+                               op=request["op"], stamp=request["stamp"],
+                               message=f"{label}请求未执行 · {message}"))
         except Rejected as exc:
             releasing = self.lock is not None
             self.stop()

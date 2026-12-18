@@ -326,18 +326,54 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.guard.enabled)
         self.assertFalse(self.b.sent)
 
+    def assert_plan_refused(self, op):
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertNotIn(("brake", True), self.b.sent)
+        self.assertEqual(self.out[-1].get("code"), "plan_rejected")
+        self.assertEqual(self.out[-1]["level"], "warn")
+        self.assertEqual(self.out[-1]["op"], op)
+        self.assertLess(self.out[-1]["stamp"], self.guard.serial)
+        self.lock.return_value.close.assert_not_called()
+
+    def test_refusal_does_not_discard_valid_idle_heartbeat_or_replay_batched_motion(self):
+        self.arm()
+        self.ik.solve.side_effect = IKPlanRejected("目标不可达")
+        for _ in range(10):
+            self.b.advance(.021)
+            self.guard.tick()
+        stamp = self.guard.serial
+        self.guard.tick([dict(op="ee", stamp=stamp, arm="left", axis="x", mm=5),
+                         dict(op="pulse", stamp=stamp, dir="stop", speed=.03),
+                         dict(op="jog", stamp=stamp, arm="left", joint=1, delta=1)])
+        self.assert_plan_refused("ee")
+        self.assertEqual(self.out[-1]["stamp"], stamp)
+        for _ in range(8):
+            self.b.advance(.021)
+            self.guard.tick()
+        self.assertTrue(self.guard.enabled)
+        self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
+
+    def test_jog_refusal_cannot_mask_actual_joint_limit_violation(self):
+        self.arm()
+        self.b.fb["arm_right"]["pos"][1] = .15
+        self.b.fb["arm_left"]["pos"][3] = .35
+        self.command("jog", arm="right", joint=2, delta=1)
+        self.assert_released()
+        self.assertFalse(any(m.get("code") == "plan_rejected" for m in self.out))
+
     def test_jog_respects_precise_urdf_limit(self):
         self.arm()
         self.b.fb["arm_left"]["pos"][0] = 1.2918 - math.radians(1)
         self.command("jog", arm="left", joint=1, delta=1)
-        self.assert_released()
+        self.assert_plan_refused("jog")
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_mirrored_joint_limit(self):
         self.arm()
         self.b.fb["arm_right"]["pos"][1] = 0.15
         self.command("jog", arm="right", joint=2, delta=1)
-        self.assert_released()
+        self.assert_plan_refused("jog")
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_jog_timeout_stops_advancing_until_still_without_disarming(self):
@@ -1258,7 +1294,7 @@ class GuardTests(unittest.TestCase):
         self.arm()
         self.assertEqual(self.out[-1]["data"]["joint_limits"]["left"][3], (-1, 0.01))
         self.command("jog", arm="left", joint=4, delta=1)
-        self.assert_released()
+        self.assert_plan_refused("jog")
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_ik_missing_only_disables_cartesian_controls(self):
@@ -1274,7 +1310,7 @@ class GuardTests(unittest.TestCase):
         self.arm()
         self.command("ee", arm="left", axis="x", mm=10)
         self.ik.solve.assert_not_called()
-        self.assert_released()
+        self.assert_plan_refused("ee")
         self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
 
     def test_ik_failures_cannot_publish(self):
