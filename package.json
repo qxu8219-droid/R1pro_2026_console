@@ -10,7 +10,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "start": "npm run build && electron .",
-    "test": "node --test tests/desktop-assets.test.cjs tests/measurement-demo.test.cjs tests/motion.test.cjs tests/repository.test.cjs tests/transport.test.cjs && python3 -B -m unittest discover -s tests",
+    "test": "node --test tests/desktop-assets.test.cjs tests/measurement-demo.test.cjs tests/measurement.test.cjs tests/motion.test.cjs tests/repository.test.cjs tests/transport.test.cjs && python3 -B -m unittest discover -s tests",
     "package": "npm run build && electron-builder --publish never",
     "test:ui": "node tests/ui.cjs && node tests/viewport.cjs && node tests/measurement-ui.cjs",
     "hooks:install": "git config --local core.hooksPath .githooks",

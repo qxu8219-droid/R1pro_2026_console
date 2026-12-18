@@ -72,6 +72,18 @@ class MeasurementTest(unittest.TestCase):
             np.testing.assert_allclose(matrix[:3, 3], origin + r @ tip, atol=1e-8)
             np.testing.assert_allclose(matrix[:3, :3], r @ rotation, atol=1e-8)
 
+    def test_transfer_yields_between_image_chunks_but_not_for_point_replies(self):
+        from bridge.measure import write_reply
+        output = io.StringIO()
+        with patch('bridge.measure.time.sleep') as pause:
+            write_reply(output, {'target': [0.,1.,2.]})
+            pause.assert_not_called()
+            payload = {'jpeg': {'head_left': 'a' * 131072}}
+            write_reply(output, payload)
+            self.assertGreaterEqual(pause.call_count, 2)
+        self.assertEqual([json.loads(s) for s in output.getvalue().splitlines()],
+                         [{'target': [0.,1.,2.]}, payload])
+
     def test_invalid_click_does_not_reuse_a_target_or_poison_retries(self):
         sample, rejected, retry = self.run_snapshot([['head_left', -20, 240], ['head_right', 280, 240]])
         self.assertIn('jpeg', sample)

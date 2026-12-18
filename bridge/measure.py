@@ -5,6 +5,7 @@ import os
 import select
 import signal
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -15,9 +16,21 @@ if __package__:
     from .stereo import PointMatcher
 
 
+def write_reply(output, fields):
+    # The status channel shares this SSH connection. Pace large JPEG replies
+    # in 32 KiB slices so telemetry can be delivered between them.
+    line = json.dumps(fields, allow_nan=False, separators=(",", ":")) + "\n"
+    chunk = 32 * 1024
+    for offset in range(0, len(line), chunk):
+        if offset:
+            time.sleep(.015)
+        output.write(line[offset:offset+chunk])
+        output.flush()
+
+
 def serve(source, output, cancelled=None):
     def reply(**fields):
-        print(json.dumps(fields, allow_nan=False, separators=(",", ":")), file=output, flush=True)
+        write_reply(output, fields)
 
     try:
         config = json.loads(source.readline(16384))

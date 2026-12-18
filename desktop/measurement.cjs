@@ -9,7 +9,8 @@ function vector(a, n) {
 class Measurement {
   constructor(id) {
     this.id = id
-    this.buffer = ''
+    this.chunks = []
+    this.size = 0
   }
   capture(client, command, config) {
     this.sizes = Object.fromEntries(cameras.map(name=>[name, config.intrinsics[name].image_size]))
@@ -46,7 +47,7 @@ class Measurement {
   close(error=expired) {
     if (this.closed) return
     this.closed = true
-    this.buffer = ''
+    this.chunks.length = 0
     clearTimeout(this.timeout)
     clearTimeout(this.expiry)
     this.resolve?.({error})
@@ -57,13 +58,17 @@ class Measurement {
   }
   receive(chunk) {
     if (this.closed) return
-    this.buffer += chunk
+    // Calling endsWith on the accumulated multi-MiB line repeatedly flattens
+    // the string, blocking status processing. Join once at the delimiter.
     const limit = this.ready ? 2048 : 17*1024*1024
-    if (!this.resolve || this.buffer.length>limit) return this.close()
-    if (!this.buffer.endsWith('\n')) return
+    if (!this.resolve) return this.close()
+    if ((this.size+=chunk.length)>limit) return this.close('测量数据过大，请检查相机分辨率')
+    this.chunks.push(chunk)
+    if (!chunk.endsWith('\n')) return
     try {
-      const {error,jpeg,joints,left,right,target} = JSON.parse(this.buffer)
-      this.buffer = ''
+      const {error,jpeg,joints,left,right,target} = JSON.parse(this.chunks.join(''))
+      this.chunks.length = 0
+      this.size = 0
       clearTimeout(this.timeout)
       if (typeof error==='string' && error && error.length<=120) {
         if (!this.ready) return this.close(error)
