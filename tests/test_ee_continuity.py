@@ -93,7 +93,7 @@ class ContinuityTests(unittest.TestCase):
                 for mm in (5, -5):
                     start = b.fb["ee_"+side]["pos"].copy()
                     previous = ref.copy()
-                    send("ee", arm=side, axis=axis, mm=mm)
+                    send("ee", arm=side, axis=axis, mm=mm, speed_mm_s=7.5)
                     job = g.jog
                     self.assertIsNotNone(job, events[-1].get("message"))
                     history = [previous] * 4

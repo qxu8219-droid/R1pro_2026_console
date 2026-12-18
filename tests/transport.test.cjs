@@ -63,7 +63,7 @@ test('A pause blocks queued work through a fresh foreground zero and confirmed r
   assert.ok(pulse(14))
   status(15,false)
   assert.equal(pulse(14,'forward'),false,'old movement cannot cross the resume barrier')
-  assert.equal(s.write({op:'ee',arm:'right',axis:'z',mm:5,stamp:14}),false)
+  assert.equal(s.write({op:'ee',arm:'right',axis:'z',mm:5,speed_mm_s:7.5,stamp:14}),false)
   assert.ok(pulse(15,'forward'))
   assert.deepEqual(sent.filter(c=>c.op==='park_ack').map(c=>c.stamp),[12,13,14])
   assert.deepEqual(sent.filter(c=>c.op==='pulse').map(c=>c.dir),['forward','stop','stop','forward'])
@@ -264,7 +264,7 @@ test('Known unsent late actions get a matching nonfatal rejection, never an ackn
   s.stream={writable:true,write:b=>!!sent.push(JSON.parse(b))}
   s.stamp=1500
   s.enabled=true
-  const cmd={op:'ee',arm:'left',axis:'z',mm:5,stamp:1199}
+  const cmd={op:'ee',arm:'left',axis:'z',mm:5,speed_mm_s:7.5,stamp:1199}
   s.write(cmd)
   assert.equal(events[0]?.level,'warn')
   assert.equal(events[0]?.code,'plan_rejected')
@@ -407,13 +407,13 @@ test('Model parser checks names, lengths, truncation and trailing bytes',()=>{
 })
 test('Bounded distance and Cartesian commands only allow explicit axes, steps and speeds',()=>{
   const step={op:'step',dir:'forward',speed:.03,mm:10,stamp:200}
-  const ee={op:'ee',axis:'y',mm:-5,arm:'right',stamp:201}
+  const ee={op:'ee',axis:'y',mm:-5,speed_mm_s:7.5,arm:'right',stamp:201}
   for(const c of [step, {...step,mm:300,dir:'right'},ee,{...ee,mm:200,axis:'z',arm:'left'}])
     assert.equal(validateCommand(c),true)
   for(const mm of [-200,-21,-1,1,20,21,199,200])assert.equal(validateCommand({...ee,mm}),true)
   for(const mm of [-201,0,1.2,201,'3'])assert.equal(validateCommand({...ee,mm}),false)
   for(const speed_mm_s of [7.5,15,30])assert.ok(validateCommand({...ee,speed_mm_s}))
-  for(const speed_mm_s of [0,.03,-15,12,30.1,'30',true,null,NaN,Infinity])
+  for(const speed_mm_s of [undefined,0,.03,-15,12,30.1,'30',true,null,NaN,Infinity])
     assert.equal(validateCommand({...ee,speed_mm_s}),false)
   for(const c of [{...step,mm:0},{...step,mm:301},{...step,mm:10.5},{...step,dir:'turn_left'},
     {...step,speed:.4},{...step,dir:'stop'},

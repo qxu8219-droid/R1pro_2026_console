@@ -132,6 +132,8 @@ class GuardTests(unittest.TestCase):
                            self.b.advance, self.lock, executor=InlinePlanner())
 
     def command(self, op, **fields):
+        if op == "ee":
+            fields.setdefault("speed_mm_s", 7.5)
         stamp = next(m["stamp"] for m in reversed(self.out) if m["type"] == "status")
         self.guard.tick([{"op": op, "stamp": stamp, **fields}])
 
@@ -760,7 +762,7 @@ class GuardTests(unittest.TestCase):
             self.b.advance(.021)
             self.guard.tick()
         stamp = self.guard.serial
-        self.guard.tick([dict(op="ee", stamp=stamp, arm="left", axis="x", mm=5),
+        self.guard.tick([dict(op="ee", stamp=stamp, arm="left", axis="x", mm=5, speed_mm_s=7.5),
                          dict(op="pulse", stamp=stamp, dir="stop", speed=.03),
                          dict(op="jog", stamp=stamp, arm="left", joint=1, delta=1)])
         self.assert_plan_refused("ee")
@@ -1028,7 +1030,7 @@ class GuardTests(unittest.TestCase):
     def test_stop_supersedes_refusal_even_when_called_without_transport(self):
         self.arm()
         self.ik.solve.side_effect = IKPlanRejected("目标不可达")
-        self.guard.tick([dict(op="ee", stamp=self.guard.serial, arm="left", axis="x", mm=5),
+        self.guard.tick([dict(op="ee", stamp=self.guard.serial, arm="left", axis="x", mm=5, speed_mm_s=7.5),
                          dict(op="stop")])
         self.assert_released()
         self.ik.solve.assert_not_called()
@@ -1459,6 +1461,12 @@ class GuardTests(unittest.TestCase):
                 self.assertFalse(self.guard.enabled)
                 self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
                 self.guard.tick()
+        self.ik.plan.assert_not_called()
+
+    def test_legacy_ee_without_a_speed_cannot_start_motion(self):
+        self.arm()
+        self.guard.tick([dict(op="ee", stamp=self.guard.serial, arm="left", axis="x", mm=5)])
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
         self.ik.plan.assert_not_called()
 
     def test_ee_wrong_model_or_missing_pair_fails_before_first_command(self):
@@ -2177,7 +2185,7 @@ class GuardTests(unittest.TestCase):
         self.b.advance(.021)
         stamp = self.guard.serial
         self.guard.tick([dict(op="pulse",stamp=stamp,dir="stop",speed=.03),
-                         dict(op="ee",stamp=stamp,arm="left",axis="z",mm=5)])
+                         dict(op="ee",stamp=stamp,arm="left",axis="z",mm=5,speed_mm_s=7.5)])
         self.assert_plan_refused("ee")
         self.ik.solve.assert_not_called()
         self.assertEqual([m for m in self.b.sent if m[0]=="drive"][-1],("drive",0.,0.,0.))

@@ -36,7 +36,10 @@ function mockRobot(status) {
   ;[0,0,0, 0,.5,0, 0,0,.45].forEach((v,i)=>view.setFloat32(96+i*4,v,true))
   status.data.dry_run = false
   status.data.ros.feedback_age_s.torso = .01
-  const send = () => accept({...structuredClone(status),stamp:++status.stamp})
+  const send = () => {
+    status.data.ee_step.reference_ready??={left:true,right:true}
+    accept({...structuredClone(status),stamp:++status.stamp})
+  }
   window.robot = {
     defaults:async()=>null,
     listen:f=>{accept=f;return ()=>{}},

@@ -932,7 +932,7 @@ class Guard:
             axis, mm = cmd.get("axis"), cmd.get("mm")
             if axis not in ("x", "y", "z") or not valid_ee_step(mm):
                 raise Rejected("末端步进参数无效")
-            speed = cmd.get("speed_mm_s", EE_SPEEDS_MM_S[0])
+            speed = cmd.get("speed_mm_s")
             if not number(speed) or speed not in EE_SPEEDS_MM_S:
                 raise Rejected("末端速度档位无效")
             if self.ik.reason:

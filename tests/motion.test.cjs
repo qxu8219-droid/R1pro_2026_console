@@ -57,7 +57,7 @@ test('Distance steps respect speed, direction and abort, concurrent pulses canno
 
 test('Simulated end-effector move only offsets the selected coordinate, in millimetres',()=>{
   const s=start()
-  const first=simulate(s,{op:'ee',axis:'y',arm:'right',mm:-10},0)
+  const first=simulate(s,{op:'ee',axis:'y',arm:'right',mm:-10,speed_mm_s:7.5},0)
   assert.ok(first.exercise.duration >= 2.1875*1000*10/7.5)
   const mid=simulate(first,pulse,first.exercise.duration/2)
   assert.equal(mid.data.ee_step.displacement_mm,-5)
@@ -69,7 +69,7 @@ test('Simulated end-effector move only offsets the selected coordinate, in milli
 
 test('Simulation accepts signed 200 mm steps and rejects invalid magnitudes',()=>{
   const s=start()
-  const ee={op:'ee',axis:'x',arm:'left'}
+  const ee={op:'ee',axis:'x',arm:'left',speed_mm_s:7.5}
   for(const mm of [-201,-1.5,0,201]){
     assert.equal(motionBusy(simulate(s,{...ee,mm},0)),false)
   }
@@ -85,6 +85,7 @@ test('Simulation accepts signed 200 mm steps and rejects invalid magnitudes',()=
 
 test('End-effector speed is independent of chassis pulses and fixed for the step',()=>{
   const ee={op:'ee',axis:'y',arm:'right',mm:-200}
+  assert.equal(motionBusy(simulate(start(),ee,0)),false)
   for(const speed_mm_s of [0,.06,45,'30',null,NaN]){
     assert.equal(motionBusy(simulate(start(),{...ee,speed_mm_s},0)),false)
   }
@@ -121,7 +122,7 @@ test('Only the end-effector on the side awaiting a stable reference is blocked',
   const s=start()
   assert.ok(precisionReady(s,'ee','left'),'simulator without a reference flag')
   s.data.dry_run=false
-  assert.ok(precisionReady(s,'ee','right'),'older status without a reference flag')
+  assert.equal(precisionReady(s,'ee','right'),false,'missing reference flag cannot authorize motion')
   for(const side of ['left','right']){
     const other=side==='left'?'right':'left'
     s.data.ee_step.reference_ready={[side]:false,[other]:true}

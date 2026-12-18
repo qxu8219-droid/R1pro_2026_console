@@ -101,7 +101,7 @@ export function precisionReady(s:Status|null, op:StepOp, side:Side) {
   if(op==='grip')return fresh(s,'gripper_'+side)
   if(!age('torso')||!age('arm_'+side)||!jointData(s,side)||!jointData(s,'torso'))return false
   return op==='jog'||(age('ee_'+side)&&s.data.feedback[`ee_${side}`]?.frame==='base_link'&&
-    !s.data.ee_step.reason&&s.data.ee_step.reference_ready?.[side]!==false)
+    !s.data.ee_step.reason&&(s.data.dry_run||s.data.ee_step.reference_ready?.[side]===true))
 }
 export function withinLimits(s:Status|null, side:Side, joint:number, delta:number) {
   const angle=jointData(s,side)?.[joint-1]
@@ -177,12 +177,7 @@ export function simulate(s:Status,c:Command,now=performance.now()):Status {
       g.pos=Math.max(0,Math.min(100,g.pos+c.delta))
     }else{
       if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s
-      if(c.op==='ee'){
-        // Requests from before the speed selector used the low setting.
-        const {speed_mm_s=eeSpeedLevels[0]}=c
-        if(!validEeStep(c.mm)||!eeSpeedLevels.includes(speed_mm_s))return s
-        c={...c,speed_mm_s}
-      }
+      if(c.op==='ee'&&(!validEeStep(c.mm)||!eeSpeedLevels.includes(c.speed_mm_s)))return s
       const d=c.op==='jog'?toRadians(Math.abs(c.delta)):0
       const duration=c.op==='step'?Math.max(750,2.1875*c.mm/c.speed):
         c.op==='ee'?Math.max(700,2.1875*1000*Math.abs(c.mm)/c.speed_mm_s):

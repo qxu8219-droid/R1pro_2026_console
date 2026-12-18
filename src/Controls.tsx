@@ -108,7 +108,7 @@ export function Controls(p:Props) {
   const actionKey=p.pausePhase?'paused':'ready'
   const precision=tool==='机械臂'?'jog':tool==='末端'?'ee':tool==='夹爪'?'grip':distance?'step':null
   const blocked=!!s&&!!precision&&!precisionReady(s,precision,side)
-  const waitingReference=precision==='ee'&&!locked&&s?.data.ee_step.reference_ready?.[side]===false
+  const waitingReference=precision==='ee'&&!locked&&!!s&&!s.data.dry_run&&s.data.ee_step.reference_ready?.[side]!==true
   const canMove=enabled&&!p.busy&&!blocked
   const arm=fresh(s,'arm_'+side)?s?.data.feedback[`arm_${side}`].pos:null
   const gripPos=fresh(s,'gripper_'+side)?s?.data.feedback[`gripper_${side}`].pos:null
