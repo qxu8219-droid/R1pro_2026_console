@@ -1,23 +1,27 @@
-import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react'
+import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, Power, Unplug, X, Terminal, LoaderCircle} from 'lucide-react'
+import {Crosshair, Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, Power, Unplug, X, Terminal, LoaderCircle} from 'lucide-react'
+import {Vision} from './Vision'
 import {Viewport} from './Viewport'
 import {Controls,bindings,type Tool} from './Controls'
 import {ConnectDialog,Device,Diagnostics,Logs} from './Panels'
-import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
+import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Reading,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
 import {version} from '../package.json'
 import './style.css'
 import './motion.css'
 
-const tabs=[['操控台',Gamepad2],['设备诊断',Activity],['操作记录',ClipboardList]] as const
+const tabs=[['操控台',Gamepad2],['视觉测量',Crosshair],['设备诊断',Activity],['操作记录',ClipboardList]] as const
 type Alert = {toast?:string, cause?:string}
 function App(){
   const [page,setPage]=useState(0)
+  const vision=page===1
+  const [reading,setReading]=useState<Reading>()
   const [dialog,setDialog]=useState<'login'|null>(null)
   const [link,setLink]=useState<'offline'|'connecting'|'online'|'demo'>('offline')
   const [host,setHost]=useState('')
   const [username,setUsername]=useState('')
   const [s,setStatus]=useState<Status|null>(null)
+  const received=useMemo(()=>performance.now(),[s])
   const [tool,setTool]=useState<Tool>('底盘')
   const [group,setGroup]=useState<Group>('left')
   const [side,setSide]=useState<Side>('left')
@@ -99,7 +103,7 @@ function App(){
     log(reason+'，已请求停控并释放本机控制')
   },[cancelInput,log,send,showCause])
   function reviewLatest(){
-    if(!enabled)return go(2)
+    if(!enabled)return go(3)
     const message=entries[0]?.message
     if(message)setAlert(prev=>prev?.cause?prev:{toast:message})
   }
@@ -247,17 +251,19 @@ function App(){
     </header>
     {practice&&<div className="demo-banner">模拟练习 · 仅演示操作与数值变化，不连接真机</div>}
     <main>
-      <div hidden={page!==0} className="workspace">
-        <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(1)}
+      <div hidden={page!==0&&!vision} className={'workspace'+(vision?' vision-mode':'')}>
+        {vision&&<Vision key={'vision-'+link} status={s} received={received} pending={pending} loadingModel={loading}
+          simulate={link==='offline'?startDemo:undefined} onReading={setReading}/>}
+        <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(2)}
           group={group} selectGroup={setGroup} showJoints={showJoints} onShowJoints={setShowJoints}/>
-        <Viewport status={s} online={online} pending={pending} visible={page===0} report={report} onBusy={setLoading}/>
+        <Viewport vision={vision} reading={reading} status={s} online={online} pending={pending} visible={page===0} report={report} onBusy={setLoading}/>
         <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable}
           busy={motionBusy(s)} side={side} onSide={selectSide} distance={distance} onDistance={setDistance}
           onSpeed={v=>{rate.current=v;setSpeed(v)}} onPress={press} onRelease={release} onEnable={enable}
           stop={()=>stop()} onStep={step} tool={tool} onTool={selectTool}/>
       </div>
-      {page===1&&<Diagnostics s={s} demo={practice}/>}
-      {page===2&&<Logs entries={entries}/>}
+      {page===2&&<Diagnostics s={s} demo={practice}/>}
+      {page===3&&<Logs entries={entries}/>}
     </main>
     <footer><Terminal/><button className={'recent '+entries[0]?.level} onClick={reviewLatest}
       title="查看操作记录"><time>{entries[0]?.time}</time><span>{entries[0]?.message}</span><ChevronRight/></button>

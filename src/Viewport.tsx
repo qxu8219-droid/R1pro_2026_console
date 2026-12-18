@@ -5,7 +5,7 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {createRobot} from './robot'
 import {interpolate, loadRobot, measuredPose, samePose, type LiveRobot, type Pose} from './urdf'
-import {cameraNames, fmt, type Status} from './protocol'
+import {cameraNames, fmt, type Status,type Reading,type XYZ} from './protocol'
 
 function disposeMeshes(group:THREE.Object3D) {
   const materials=new Set<THREE.Material>()
@@ -70,7 +70,57 @@ function sceneSetup(el: HTMLDivElement) {
   ctrl.minZoom=.65
   ctrl.maxZoom=2.6
   ctrl.maxPolarAngle=Math.PI/2-.02
-  const render=()=>{if(el.clientWidth&&el.clientHeight) renderer.render(scene,cam)}
+  let project:(()=>void)|undefined, fit:(()=>void)|undefined
+  const render=()=>{
+    if(!el.clientWidth||!el.clientHeight)return
+    renderer.render(scene,cam)
+    project?.()
+  }
+  // Project through the actual base_link including its floor offset. Screen
+  // space strokes keep a constant width and stay visible through the model.
+  function measure(reading:Reading|undefined, overlay:SVGSVGElement|null) {
+    const measuring=!!project
+    project=fit=undefined
+    ctrl.minZoom=.65
+    if(!reading||!overlay){
+      if(measuring)home()
+      return
+    }
+    const base=exact?.group.getObjectByName('base_link')
+    const world=([x,y,z]:XYZ)=>base?base.localToWorld(new THREE.Vector3(x,y,z)):
+      new THREE.Vector3(y,z+robot.position.y,x)
+    const points=[reading.left,reading.right,reading.target].map(world)
+    fit=()=>{
+      cam.updateMatrixWorld()
+      const bound=Math.max(1,...points.map(p=>{
+        const {x,y}=p.clone().project(cam)
+        return Math.max(Math.abs(x)/.78,Math.abs(y)/.75)
+      }))
+      if(bound>1){
+        cam.zoom/=bound
+        ctrl.minZoom=Math.min(.65,cam.zoom)
+        cam.updateProjectionMatrix()
+      }
+    }
+    const lines=overlay.querySelectorAll('line')
+    const dots=overlay.querySelectorAll('circle')
+    project=()=>{
+      const xy=points.map(p=>{
+        const {x,y}=p.clone().project(cam)
+        return [String((x+1)*el.clientWidth/2),String((1-y)*el.clientHeight/2)]
+      })
+      lines.forEach((line,i)=>{
+        line.setAttribute('x1',xy[i][0]);line.setAttribute('y1',xy[i][1])
+        line.setAttribute('x2',xy[2][0]);line.setAttribute('y2',xy[2][1])
+      })
+      dots.forEach((dot,i)=>{
+        dot.setAttribute('cx',xy[i][0]);dot.setAttribute('cy',xy[i][1])
+      })
+    }
+    // A higher vantage separates the target from the grippers in depth.
+    // Frame once on entry and reset, never while orbiting or zooming.
+    home()
+  }
   function freeze(){
     cancelAnimationFrame(animation)
     movingTo=null
@@ -87,11 +137,13 @@ function sceneSetup(el: HTMLDivElement) {
     render()
   }
   function home(){
-    cam.position.set(3.2,2.35,5.95)
+    if(project)cam.position.set(.8,5.3,5.95)
+    else cam.position.set(3.2,2.35,5.95)
     cam.zoom=1
     cam.updateProjectionMatrix()
     ctrl.target.set(0, .84,0)
     ctrl.update()
+    fit?.()
     render()
   }
   function resize() {
@@ -101,6 +153,7 @@ function sceneSetup(el: HTMLDivElement) {
     Object.assign(cam,{left:-w/h*half,right:w/h*half,top:half,bottom:-half})
     cam.updateProjectionMatrix()
     renderer.setSize(w,h)
+    fit?.()
     render()
   }
   ctrl.addEventListener('change',render)
@@ -115,7 +168,7 @@ function sceneSetup(el: HTMLDivElement) {
       cam.updateProjectionMatrix()
       render()
     },
-    clearModel, freeze,
+    clearModel, freeze, measure,
     install(model:LiveRobot){
       exact=model
       exact.group.position.y=.002
@@ -191,9 +244,11 @@ function CameraView({online}:{online:boolean}){
   </div>
 }
 
-export function Viewport({status,online,visible,pending,report,onBusy}:{status:Status|null,online:boolean,pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
+export function Viewport({status,online,visible,pending,report,onBusy,vision,reading}:{vision:boolean,reading?:Reading,status:Status|null,online:boolean,pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
   const [view,setView]=useState<'model'|'camera'>('model')
   const [wide,setWide]=useState(false)
+  const overlay=useRef<SVGSVGElement>(null)
+  useLayoutEffect(()=>setWide(false),[vision])
   const [failed,setFailed]=useState(false)
   const [model,setModel]=useState<'idle'|'loading'|'ready'|'error'>('idle')
   const [sync,setSync]=useState<'waiting'|'live'|'frozen'>('waiting')
@@ -269,17 +324,25 @@ export function Viewport({status,online,visible,pending,report,onBusy}:{status:S
     return ()=>window.removeEventListener('keydown',exit)
   },[])
   const active=connected&&model==='ready'
+  const showPoint=vision && !!reading && (!connected || (active && sync==='live'))
+  useLayoutEffect(()=>{
+    studio.current?.measure(showPoint?reading:undefined,overlay.current)
+  },[reading,showPoint])
   const velocity=status?.data.feedback.chassis
   return <section className={'stage panel'+(wide?' expanded':'')}>
     <div className="stage-header">
-      <div className="view-switch">
+      {vision?<h2><Box/>三维视图</h2>:<div className="view-switch">
         <button className={view==='model'?'chosen':''} onClick={()=>setView('model')}><Box/>三维视图</button>
         <button className={view==='camera'?'chosen':''} onClick={()=>setView('camera')}><Camera/>相机画面</button>
-      </div>
+      </div>}
       <button aria-label={wide?'退出全屏':'放大视图'} className="icon-btn" onClick={()=>setWide(!wide)}>{wide?<Minimize/>:<Maximize/>}</button>
     </div>
-    <div className="scene" hidden={view!=='model'}>
+    <div className="scene" hidden={!vision&&view!=='model'}>
       <div className="canvas" ref={el}/>
+      {showPoint&&<svg className="measure-lines" role="img" aria-label="目标点与左右夹爪测距线" ref={overlay}>
+        <line className="left"/><line className="right"/>
+        <circle r={5} className="left"/><circle r={5} className="right"/><circle r={7}/>
+      </svg>}
       <div className="scene-tag" role="status">
         <span className={'badge '+(active?(sync==='live'?'green':'amber'):'')}>
           {model==='loading'?<LoaderCircle className="spin"/>:active?<Radio/>:<Orbit/>}
@@ -296,8 +359,8 @@ export function Viewport({status,online,visible,pending,report,onBusy}:{status:S
       </div>
       <div className="scene-help"><Mouse size={14}/> 拖动旋转 · 滚轮缩放</div>
     </div>
-    {view==='camera'&&<CameraView online={connected&&visible}/>}
-    <div className="velocities">{['纵向速度','横向速度','角速度'].map((name,i)=>
-      <div key={name}><div>{i===0?<ArrowUpDown size={14}/>:i===1?<ArrowLeftRight size={14}/>:<RotateCw size={14}/>}{name}</div><strong>{fmt(velocity&&[velocity.vx,velocity.vy,velocity.wz][i],2)}</strong> <small>{i===2?'rad/s':'m/s'}</small></div>)}</div>
+    {!vision&&view==='camera'&&<CameraView online={connected&&visible}/>}
+    {!vision&&<div className="velocities">{['纵向速度','横向速度','角速度'].map((name,i)=>
+      <div key={name}><div>{i===0?<ArrowUpDown size={14}/>:i===1?<ArrowLeftRight size={14}/>:<RotateCw size={14}/>}{name}</div><strong>{fmt(velocity&&[velocity.vx,velocity.vy,velocity.wz][i],2)}</strong> <small>{i===2?'rad/s':'m/s'}</small></div>)}</div>}
   </section>
 }
