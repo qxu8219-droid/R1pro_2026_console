@@ -28,20 +28,21 @@ class DistanceStep:
         """Return this tick's velocity. The step ends when its distance is issued."""
         if self.done:
             return self._zero
-        # Do not catch up after a delayed tick.
-        period = min(.1, max(0., now - self.last_tick))
+        # The previous velocity was in effect for the entire elapsed interval.
+        elapsed = max(0., now - self.last_tick)
         self.last_tick = now
+        self.traveled += self.command * elapsed
+        period = min(.1, elapsed)  # Limit the next ramp increment after a delay.
         body = sample["data"]["feedback"].get("chassis")
         if body is not None:
             self.traveled_mm += self.sign * body[("vx", "vy")[self.axis]] * period * 1000
-        remaining = self.mm / 1000. - self.traveled
+        remaining = max(0., self.mm / 1000. - self.traveled)
         # Solve v * response + v² / (2 * decel) <= remaining for the speed cap.
         maximum = math.sqrt((self._decel * self._response)**2 + 2 * self._decel * remaining) - self._decel * self._response
         target = min(self.speed, maximum)
         self.command = max(self.command - .18*period, min(target, self.command + .14*period))
-        self.traveled += self.command * period
         # A short first tick can also produce a small speed while ramping up.
-        if (target <= 1e-3 and self.command <= 1e-3) or now >= self.deadline:
+        if remaining == 0 or (target <= 1e-3 and self.command <= 1e-3) or now >= self.deadline:
             self.command = 0.
             self.done = True
             return self._zero

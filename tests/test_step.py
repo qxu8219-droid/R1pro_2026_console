@@ -8,13 +8,16 @@ def sample(vx=0.):
     return {"data": {"feedback": {"chassis": {"vx": vx, "vy": 0., "wz": 0.}}}}
 
 
-def run(step, period=.02):
-    issued, velocity = 0., None
+def run(step, intervals=(), velocity=(0., 0., 0.)):
+    issued = 0.
+    intervals = iter(intervals)
     now = step.last_tick
     for _ in range(5000):
+        period = next(intervals, .02)
+        # The previous output was held throughout this interval.
+        issued += abs(velocity[0] + velocity[1]) * period
         now += period
         velocity = step.update(sample(), now)
-        issued += abs(velocity[0] + velocity[1]) * period
         if step.done:
             return issued, now - step.started
     raise AssertionError("step never finished")
@@ -26,8 +29,25 @@ class DistanceStepTests(unittest.TestCase):
         first = step.update(sample(), .001)
         self.assertFalse(step.done)
         self.assertGreater(first[0], 0.)
-        issued, _ = run(step)
+        issued, _ = run(step, velocity=first)
         self.assertLess(abs(issued * 1000 - step.mm), 1.)
+
+    def test_integrates_last_output_over_irregular_intervals(self):
+        for intervals in ([.1] * 7, [.02] * 40 + [.4]):
+            with self.subTest(intervals=intervals):
+                step = DistanceStep("forward", 100, .1, 0.)
+                issued, _ = run(step, intervals)
+                self.assertLess(abs(issued * 1000 - step.mm), 1.)
+                self.assertAlmostEqual(step.traveled, issued)
+
+    def test_delay_past_target_ends_step_without_more_motion(self):
+        step = DistanceStep("forward", 100, .1, 0.)
+        intervals = [.02] * 40 + [1.2]
+        issued, elapsed = run(step, intervals)
+        self.assertGreater(issued * 1000, step.mm)
+        self.assertAlmostEqual(elapsed, sum(intervals))
+        self.assertAlmostEqual(step.traveled, issued)
+        self.assertEqual(step.command, 0.)
 
     def test_issued_distance_matches_the_request(self):
         for direction, expected in (("forward", (0, 1)), ("back", (0, -1)), ("left", (1, 1)), ("right", (1, -1))):
