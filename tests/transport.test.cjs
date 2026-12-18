@@ -28,7 +28,7 @@ test('Stale or future motion is discarded, stop is unconditional', () => {
   s.write({op:'stop'})
   assert.deepEqual(sent,[{op:'arm',stamp:550},{op:'stop'}])
 })
-test('Only a known unsent late EE request gets a nonfatal plan rejection',()=>{
+test('Known unsent late actions get a matching nonfatal rejection, never an acknowledgement for motion',()=>{
   const events=[],sent=[]
   const s=new RobotSession(msg=>events.push(msg),()=>{})
   s.stream={writable:true,write:b=>!!sent.push(JSON.parse(b))}
@@ -41,7 +41,11 @@ test('Only a known unsent late EE request gets a nonfatal plan rejection',()=>{
   assert.equal(sent.length,0)
   s.write({...cmd,stamp:1501})
   s.write({op:'jog',arm:'left',joint:1,delta:1,stamp:1199})
-  assert.equal(events.filter(e=>e.code==='plan_rejected').length,1)
+  s.write({op:'grip',arm:'left',delta:2,stamp:1198})
+  s.write({op:'step',dir:'left',speed:.06,mm:50,stamp:1197})
+  s.write({op:'pulse',dir:'stop',speed:.06,stamp:1196})
+  assert.deepEqual(events.map(e=>[e.op,e.stamp]),[['ee',1199],['jog',1199],['grip',1198],['step',1197]])
+  assert.ok(events.every(e=>e.code==='plan_rejected'&&e.level==='warn'))
   assert.equal(sent.length,0)
 })
 test('Window and renderer stops are idempotent and suspend queued movement until disarmed',()=>{

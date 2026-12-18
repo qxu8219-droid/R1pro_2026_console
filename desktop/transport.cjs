@@ -136,9 +136,10 @@ class RobotSession {
     } else {
       if (this.stopStamp !== null) return false
       if (cmd.stamp > this.stamp || cmd.stamp < this.stamp-300) {
-        if (this.enabled && cmd.op === 'ee' && cmd.stamp < this.stamp-300) {
-          this.send({type:'event', level:'warn', code:'plan_rejected',
-            message:'末端请求未执行，所用反馈已过期，指令未发送'})
+        const label = {ee:'末端',jog:'关节',step:'底盘步进',grip:'夹爪'}[cmd.op]
+        if (this.enabled && label && cmd.stamp < this.stamp-300) {
+          this.send({type:'event', level:'warn', code:'plan_rejected', op:cmd.op, stamp:cmd.stamp,
+            message:label+'请求未执行，所用反馈已过期，指令未发送'})
         }
         return false
       }
