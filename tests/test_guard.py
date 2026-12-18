@@ -1573,6 +1573,75 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.b.opened)
         self.assertIn("底盘速度反馈过期",self.out[-1]["message"])
 
+    def parked_after_step(self):
+        self.coasting_step()
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(12):
+            self.pulse()
+        self.assertIsNone(self.guard.step)
+        self.assertTrue(self.guard.enabled)
+        return len(self.b.sent)
+
+    def test_cancelled_press_before_control_tick_does_not_release_brake(self):
+        n = self.parked_after_step()
+        self.command("pulse", dir="forward", speed=.03)
+        for _ in range(6):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+        self.assertNotIn(("drive", .03, 0, 0), self.b.sent[n:])
+        self.command("grip", arm="right", delta=2)
+        for _ in range(6):
+            self.pulse()
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
+    def test_resume_requires_a_fresh_final_stationary_sample(self):
+        n = self.parked_after_step()
+        self.command("pulse", dir="forward", speed=.03)
+        self.b.fb["chassis"]["vx"] = .009
+        self.b.advance(.021)
+        self.guard.tick()
+        self.assertFalse(self.guard.enabled)
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+        self.assertNotIn(("drive", .03, 0, 0), self.b.sent[n:])
+
+    def test_frozen_source_clock_while_braked_does_not_allow_resume(self):
+        n = self.parked_after_step()
+        self.b.fb["chassis"]["stamp_s"] = self.b.now - .02
+        for _ in range(7):
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assertFalse(self.guard.enabled)
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
+    def test_old_commands_in_batch_cannot_override_fresh_post_brake_press(self):
+        n = self.parked_after_step()
+        self.b.advance(.021)
+        self.guard.tick([dict(op="pulse", stamp=self.guard.serial, dir="forward", speed=.03),
+                         dict(op="pulse", stamp=self.guard.braked_stamp, dir="right", speed=.03)])
+        self.assertNotIn(("drive", 0, -.03, 0), self.b.sent[n:])
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
+    def test_parked_chassis_can_start_a_distinct_new_distance_step(self):
+        n = self.parked_after_step()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            self.command("step", dir="left", mm=50, speed=.06)
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIn(("brake", False), self.b.sent[n:])
+        self.assertGreater([m[2] for m in self.b.sent[n:] if m[0]=="drive"][-1], 0.)
+
+    def test_continued_slow_drift_after_braking_does_not_count_as_rest(self):
+        n = self.parked_after_step()
+        self.b.fb["chassis"]["vx"] = .0024
+        for _ in range(30):
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assertFalse(self.guard.enabled)
+        self.assertNotIn(("brake", False), self.b.sent[n:])
+
     def test_step_clock_drift_disarms_and_brakes(self):
         self.b.fb["chassis"]["stamp_s"] = 600.
         self.arm()

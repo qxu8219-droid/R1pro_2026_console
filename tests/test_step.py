@@ -42,7 +42,7 @@ class DistanceTests(unittest.TestCase):
                      ('back',301,.06),('left',10.5,.06),('left',10,.2)]:
             with self.assertRaises(ValueError):
                 DistanceStep(*args,sample(),1.)
-        for bad in [sample(vx=.03),sample(age=.11),sample(age=float('nan'))]:
+        for bad in [sample(vx=.03),sample(age=.11),sample(age=float('nan')),sample(stamp=0.)]:
             with self.assertRaises(ValueError):
                 DistanceStep('left',50,.06,bad,1.)
         s=DistanceStep('left',50,.06,sample(),1.)

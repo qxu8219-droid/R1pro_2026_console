@@ -19,7 +19,8 @@ class DistanceStep:
         # ROS samples carry a device stamp. Synthetic inputs may only have an age.
         received = now - age
         stamp = body.get("stamp_s", received)
-        if type(stamp) not in (int, float) or not math.isfinite(stamp):
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or ("stamp_s" in body and stamp <= 0)):
             raise ValueError("速度反馈时间无效")
         return stamp, values, received
 
@@ -74,13 +75,13 @@ class DistanceStep:
                     self._brake("底盘步进未在目标范围停稳", now)
                 elif not self.warning or now-self.braking_since >= .20:
                     self.done = True
+                    self.stopped_stamp = self.stamp
+                    self.stopped_yaw = self.yaw
         if self.warning and not self.done and now - self.braking_since >= .6:
             raise ValueError(f"{self.warning}，无法确认底盘停稳")
         return self._zero
 
-    def update(self, sample, now):
-        if self.done:
-            return self._zero
+    def _observe(self, sample, now):
         elapsed = now - self.last_tick
         self.last_tick = now
         stamp, velocity, received = self._read(sample, now)
@@ -106,6 +107,21 @@ class DistanceStep:
                 or abs(velocity[1-self.axis]) > .035 or self.traveled_mm < -2.
                 or velocity[self.axis]*self.sign < -.02 or abs(velocity[self.axis]) > self.speed+.035):
             raise ValueError("底盘速度或运动方向异常")
+        return elapsed, dt, velocity
+
+    def check_parked(self, sample, now):
+        # Continue the same source clock and drift checks until an explicit
+        # post-stop drive request is actually ready for publication.
+        _, _, velocity = self._observe(sample, now)
+        if (max(map(abs, velocity)) >= .005 or abs(self.yaw-self.stopped_yaw) > .005
+                or math.dist(self.rest_position, (self.traveled_mm, self.cross_mm)) > .5):
+            raise ValueError("已请求制动的底盘再次移动")
+        return self.stamp > self.stopped_stamp
+
+    def update(self, sample, now):
+        if self.done:
+            return self._zero
+        elapsed, dt, velocity = self._observe(sample, now)
         remaining = (self.mm-self.traveled_mm) / 1000.
         if remaining < -.004:
             self._brake("底盘步进超出目标范围", now)

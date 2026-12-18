@@ -479,6 +479,7 @@ class Guard:
         self.pulse_deadline = self.last_pulse = self.arm_deadline = 0
         self.velocity = ZERO
         self.brake_requested = False
+        self.brake_monitor = None
         self.braked_stamp = 0
         self.epoch = None
 
@@ -513,6 +514,7 @@ class Guard:
             self.completed.clear()
             self.velocity = ZERO
             self.brake_requested = False
+            self.brake_monitor = None
             try:
                 self.bridge.close()
             finally:
@@ -557,15 +559,6 @@ class Guard:
 
     def step_fields(self):
         return dict(dir=self.step.dir, mm=self.step.mm, traveled_mm=self.step.traveled_mm)
-
-    def resume_chassis(self, stamp):
-        if self.brake_requested:
-            # An idle heartbeat, a queued pre-stop request or arm motion
-            # cannot release a brake requested by a previous distance step.
-            if stamp <= self.braked_stamp:
-                raise Rejected("底盘指令早于停稳确认")
-            self.brake_requested = False
-            self.next_brake = self.next_report = 0
 
     def complete(self, key, fields, message):
         self.completed[key] = dict(active=False, status="done", progress=1., **fields)
@@ -702,6 +695,8 @@ class Guard:
             return
         if not self.enabled:
             raise Rejected("控制未启用")
+        if (op == "step" or (op == "pulse" and cmd.get("dir") != "stop")) and stamp <= self.braked_stamp:
+            raise Rejected("底盘指令早于停稳确认")
         if op == "pulse":
             direction, speed = cmd.get("dir"), cmd.get("speed")
             if (not number(speed) or speed not in TURN_SPEED
@@ -709,8 +704,6 @@ class Guard:
                 raise Rejected("无效的底盘指令")
             if direction != "stop" and (self.jog or self.grip or self.step):
                 raise Rejected("不能同时执行手动移动和步进动作")
-            if direction != "stop":
-                self.resume_chassis(stamp)
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
             self.last_pulse = now
@@ -731,7 +724,6 @@ class Guard:
             except ValueError as exc:
                 raise Rejected(str(exc)) from exc
             self.step_bound = tuple(x * speed for x in DIRECTIONS[direction])
-            self.resume_chassis(stamp)
             self.send(event("info", f"开始底盘步进 {mm} mm"))
             return
         side, delta = cmd.get("arm"), cmd.get("delta")
@@ -775,6 +767,18 @@ class Guard:
         self.next_output = max(self.next_output + PERIOD, now + 0.5 * PERIOD)
         velocity = self.velocity
         notice = None
+        if self.brake_monitor:
+            try:
+                fresh = self.brake_monitor.check_parked(sample, now)
+            except ValueError as exc:
+                raise Rejected(str(exc)) from exc
+            if fresh and (self.step or velocity != ZERO):
+                self.brake_monitor = None
+                self.brake_requested = False
+                self.next_brake = self.next_report = 0
+            elif self.step or velocity != ZERO:
+                # Do not defer an unconfirmed movement until a later tick.
+                raise Rejected("制动后未收到新的底盘速度反馈")
         if self.step:
             stopping = self.step.stopping
             try:
@@ -804,6 +808,7 @@ class Guard:
                 self.completed["step"] = dict(active=False, status="incomplete",
                                               progress=self.step.progress, **self.step_fields())
                 self.braked_stamp = self.serial
+                self.brake_monitor = self.step
                 self.next_report = 0
                 self.send(event("info", f"底盘反馈已停稳 · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
                                         "保留控制权，继续请求制动"))
