@@ -77,6 +77,23 @@ test('Precision buttons reject stale motion feedback before sending',()=>{
   assert.equal(precisionReady(s,'step','left'),false)
 })
 
+test('Only the end-effector on the side awaiting a stable reference is blocked',()=>{
+  const {precisionReady}=require('../src/protocol.ts')
+  const s=start()
+  assert.ok(precisionReady(s,'ee','left'),'simulator without a reference flag')
+  s.data.dry_run=false
+  assert.ok(precisionReady(s,'ee','right'),'older status without a reference flag')
+  for(const side of ['left','right']){
+    const other=side==='left'?'right':'left'
+    s.data.ee_step.reference_ready={[side]:false,[other]:true}
+    assert.equal(precisionReady(s,'ee',side),false)
+    assert.ok(precisionReady(s,'ee',other))
+    for(const op of ['jog','grip','step'])assert.ok(precisionReady(s,op,side))
+    s.data.ee_step.reference_ready[side]=true
+    assert.ok(precisionReady(s,'ee',side))
+  }
+})
+
 test('Single actions require a fresh stationary chassis on all three axes',()=>{
   const {precisionReady}=require('../src/protocol.ts')
   for(const op of ['step','jog','ee','grip']){

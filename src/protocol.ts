@@ -34,7 +34,8 @@ export type Status = {
     joint_limits: Partial<Record<Group,Bounds>>,
     arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number,traveled_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
-    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string},
+    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string,
+      reference_ready?:Record<Side,boolean>},
     grip:{active:boolean,until?:number}
   }
 }
@@ -89,7 +90,8 @@ export function precisionReady(s:Status|null, op:StepOp, side:Side) {
   if(op==='step')return true
   if(op==='grip')return fresh(s,'gripper_'+side)
   if(!age('torso')||!age('arm_'+side)||!jointData(s,side)||!jointData(s,'torso'))return false
-  return op==='jog'||(age('ee_'+side)&&s.data.feedback[`ee_${side}`]?.frame==='base_link'&&!s.data.ee_step.reason)
+  return op==='jog'||(age('ee_'+side)&&s.data.feedback[`ee_${side}`]?.frame==='base_link'&&
+    !s.data.ee_step.reason&&s.data.ee_step.reference_ready?.[side]!==false)
 }
 export function withinLimits(s:Status|null, side:Side, joint:number, delta:number) {
   const angle=jointData(s,side)?.[joint-1]

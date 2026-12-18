@@ -47,14 +47,15 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
   </div>
 }
 const axes = [['x','前','后'],['y','左','右'],['z','上','下']] as const
-function EndEffector({s,side,canMove,onStep,disabled}:{
-  s:Status|null,side:Side,canMove:boolean,onStep:Props['onStep'],disabled:boolean
+function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
+  s:Status|null,side:Side,canMove:boolean,onStep:Props['onStep'],disabled:boolean,waitingReference:boolean
 }){
   const [input,setInput]=useState('5')
   const key=`ee_${side}` as const
   const measured=fresh(s,key)?s?.data.feedback[key]:null
   const supported=measured?.frame==='base_link'
-  const reason=s?.data.ee_step.reason || (s&&!supported?'等待底盘坐标系下的末端反馈':'')
+  const reason=s?.data.ee_step.reason || (s&&!supported?'等待底盘坐标系下的末端反馈':
+    waitingReference?'等待关节保持目标与反馈稳定。':'')
   const mm=Number(input)
   const valid=Number.isInteger(mm)&&mm>=1&&mm<=20
   function move(axis:Axis,sign:number){
@@ -71,7 +72,7 @@ function EndEffector({s,side,canMove,onStep,disabled}:{
         <strong>{axis.toUpperCase()}</strong>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,1)}><Plus/>{positive}</button>
       </div>)}</div>
-    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'侧偏和进度偏差仅提醒。未到位时不自动补走，请观察整条手臂。')}</p>
+    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'按当前朝向规划，请留意整条手臂。侧偏和进度偏差仅提醒，未到位不自动补走。')}</p>
   </div>
 }
 
@@ -87,6 +88,7 @@ export function Controls(p:Props) {
   const locked=p.dir!=='stop'||p.busy
   const precision=tool==='机械臂'?'jog':tool==='末端'?'ee':tool==='夹爪'?'grip':distance?'step':null
   const blocked=!!s&&!!precision&&!precisionReady(s,precision,side)
+  const waitingReference=precision==='ee'&&!locked&&s?.data.ee_step.reference_ready?.[side]===false
   const canMove=enabled&&!p.busy&&!blocked
   const arm=fresh(s,'arm_'+side)?s?.data.feedback[`arm_${side}`].pos:null
   const gripPos=fresh(s,'gripper_'+side)?s?.data.feedback[`gripper_${side}`].pos:null
@@ -95,7 +97,7 @@ export function Controls(p:Props) {
   const hint=!s?'连接机器人或进入模拟练习后可使能。':s.reason||
     (p.busy?'执行中，按 Esc 可中止并释放控制。':
      blocked&&fresh(s,'chassis')&&!chassisStationary(s)?'请等待底盘停稳再执行单步。':
-     blocked?'等待有效的步进反馈，请检查设备诊断。':
+     blocked&&!waitingReference?'等待有效的步进反馈，请检查设备诊断。':
      !enabled?'使能将释放底盘刹车，请先确认周围安全。':
      brakeRequested?'已请求制动，下次底盘运动将松闸。':'按 Esc 或切出窗口将停控并释放控制权。')
   return <section className="panel controls side-panel">
@@ -137,7 +139,7 @@ export function Controls(p:Props) {
       <div className="muted usage">{distance?(valid?'单击走一步 · 按速度反馈估算距离':'请输入 10–300 之间的整数。'):<><Keyboard/>按住移动，松开停止</>}</div>
     </div>:<>
       <div className="choices">{(['left','right'] as Side[]).map(key=><button key={key} disabled={locked} className={side===key?'selected':''} onClick={()=>p.onSide(key)}>{key==='left'?'左':'右'}{tool==='夹爪'?'夹爪':'臂'}</button>)}</div>
-      {tool==='末端'?<EndEffector s={s} side={side} canMove={canMove} onStep={p.onStep} disabled={locked}/>:
+      {tool==='末端'?<EndEffector s={s} side={side} canMove={canMove} onStep={p.onStep} disabled={locked} waitingReference={waitingReference}/>:
       tool==='机械臂'? <div className="joints">
         <div className="small-heading">选择关节<span className="muted">当前角度</span></div>
         <div className="joint-grid">{Array.from({length:7},(_,j)=><button key={j} disabled={locked} className={joint===j+1?'selected':''} onClick={()=>setJoint(j+1)}>J{j+1} <strong>{arm?fmt(degrees(arm[j]))+'°':'—'}</strong></button>)}</div>

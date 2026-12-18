@@ -280,6 +280,29 @@ async function main(){
     await click('夹爪')
     await checkRefusal('grip',page.locator('.gripper .step button').last())
     await click('末端')
+    const waitingReference=page.getByText('等待关节保持目标与反馈稳定。',{exact:true})
+    const eeControls=page.locator('.controls')
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.ee_step.reference_ready={left:false,right:true}
+      f.send()
+    })
+    await waitingReference.waitFor()
+    assert.equal(await eeControls.locator('.axis-buttons button:disabled').count(),6)
+    assert.ok(await button('停止并释放控制').isEnabled())
+    await eeControls.getByRole('button',{name:'右臂',exact:true}).click()
+    assert.equal(await waitingReference.count(),0)
+    assert.ok(await button('上').isEnabled())
+    await eeControls.getByRole('button',{name:'左臂',exact:true}).click()
+    await waitingReference.waitFor()
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.ee_step.reference_ready.left=true
+      f.send()
+    })
+    await waitingReference.waitFor({state:'hidden'})
+    assert.equal(await calls('ee'),0,'a fresh reference must not start motion automatically')
+    assert.equal(await calls('stop'),0)
     await click('上')
     await page.evaluate(()=>{
       const f=window.fixture
@@ -299,10 +322,12 @@ async function main(){
     await page.evaluate(()=>{
       const f=window.fixture
       f.status.data.ee_step={active:true,status:'running',axis:'z',mm:5,arm:'left',progress:.032,displacement_mm:.16,lateral_mm:1.22}
+      f.status.data.ee_step.reference_ready={left:false,right:true}
       f.send()
       f.notice('warn','末端侧偏提醒 · 左臂 Z+5 mm · 侧偏约 1.22 mm（超过提醒线 1.00 mm），沿向 0.16 mm，仅提醒')
     })
     assert.match(await reason(),/末端侧偏提醒/)
+    assert.equal(await waitingReference.count(),0,'an active move does not need a start reference')
     const onWarning=await calls('pulse')
     await elapse(800)
     assert.match(await feedback.innerText(),/侧偏 1\.22 mm/)
@@ -318,7 +343,7 @@ async function main(){
     assert.ok(await page.getByRole('button',{name:'上',exact:true}).isDisabled())
     assert.ok(await page.getByText('已使能',{exact:true}).isVisible())
     await page.evaluate(()=>{
-      Object.assign(window.fixture.status.data.ee_step,{active:false,status:'done',progress:1,displacement_mm:5})
+      Object.assign(window.fixture.status.data.ee_step,{active:false,status:'done',progress:1,displacement_mm:5,reference_ready:{left:true,right:true}})
       window.fixture.send()
     })
     await feedback.getByText('轴向到位',{exact:true}).waitFor()
