@@ -1,13 +1,26 @@
-import {useEffect, useRef, useState} from 'react'
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react'
 import {ArrowUpDown,ArrowLeftRight,RotateCw,Box, Camera, CameraOff, LoaderCircle, Maximize, Minimize, Mouse, Plus, Minus, Scan, Orbit, Radio} from 'lucide-react'
 import * as THREE from 'three'
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {createRobot} from './robot'
-import {loadRobot} from './urdf'
-import {cameraNames, fmt, fresh, type Status, type ModelData} from './protocol'
+import {interpolate, loadRobot, measuredPose, samePose, type LiveRobot, type Pose} from './urdf'
+import {cameraNames, fmt, fresh, type Status} from './protocol'
 
-function sceneSetup(el: HTMLDivElement, data:ModelData|null) {
+function disposeMeshes(group:THREE.Object3D) {
+  const materials=new Set<THREE.Material>()
+  const geometries=new Set<THREE.BufferGeometry>()
+  group.traverse(child=>{
+    if(child instanceof THREE.Mesh||child instanceof THREE.LineSegments){
+      geometries.add(child.geometry)
+      for(const material of [child.material].flat()) materials.add(material)
+    }
+  })
+  geometries.forEach(geometry=>geometry.dispose())
+  materials.forEach(material=>material.dispose())
+}
+
+function sceneSetup(el: HTMLDivElement) {
   const scene=new THREE.Scene()
   const cam=new THREE.OrthographicCamera(-1,1,1,-1,.01,40)
   const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true})
@@ -47,16 +60,32 @@ function sceneSetup(el: HTMLDivElement, data:ModelData|null) {
     const ring=new THREE.Mesh(new THREE.RingGeometry(radius-.003,radius,96), new THREE.MeshBasicMaterial({color:0x3974f5,transparent:true,opacity}))
     ring.rotation.x=-Math.PI/2; scene.add(ring)
   }
-  const exact=data ? loadRobot(data) : null
-  const robot=exact?.group ?? createRobot()
+  const robot=createRobot()
   robot.position.y=.002
   scene.add(robot)
+  let exact:LiveRobot|null=null
+  let displayed:Pose|null=null, movingTo:Pose|null=null, animation=0, validUntil=0
   const ctrl=new OrbitControls(cam,renderer.domElement)
   ctrl.enablePan=false
   ctrl.minZoom=.65
   ctrl.maxZoom=2.6
   ctrl.maxPolarAngle=Math.PI/2-.02
-  const render=()=>renderer.render(scene,cam)
+  const render=()=>{if(el.clientWidth&&el.clientHeight) renderer.render(scene,cam)}
+  function freeze(){
+    cancelAnimationFrame(animation)
+    movingTo=null
+    return displayed!==null
+  }
+  function clearModel(){
+    freeze()
+    displayed=null
+    if(!exact)return
+    scene.remove(exact.group)
+    disposeMeshes(exact.group)
+    exact=null
+    robot.visible=true
+    render()
+  }
   function home(){
     cam.position.set(3.2,2.35,5.95)
     cam.zoom=1
@@ -86,21 +115,48 @@ function sceneSetup(el: HTMLDivElement, data:ModelData|null) {
       cam.updateProjectionMatrix()
       render()
     },
-    update(s:Status) {
-      if(!exact||!s.torso)return
-      const f=s.data.feedback
-      exact.update({left:f.arm_left.pos,right:f.arm_right.pos,torso:s.torso,gripLeft:f.gripper_left.pos,gripRight:f.gripper_right.pos})
-      render()
+    clearModel, freeze,
+    install(model:LiveRobot){
+      exact=model
+      exact.group.position.y=.002
+      exact.group.visible=false
+      scene.add(exact.group)
+    },
+    update(target:Pose,expires:number) {
+      if(!exact)return
+      validUntil=expires
+      if(movingTo&&samePose(movingTo,target))return
+      cancelAnimationFrame(animation)
+      const start=performance.now(), from=displayed
+      const immediate=!movingTo||!from||!el.clientWidth
+      movingTo=target
+      if(from&&samePose(from,target))return
+      robot.visible=false
+      exact.group.visible=true
+      // Blend only towards a measured position. On recovery snap straight to
+      // the latest sample rather than replaying motion missed during a gap.
+      let last=0
+      function draw(){
+        const now=performance.now()
+        if(!exact||!movingTo)return
+        if(now>=validUntil){freeze();return}
+        const fraction=immediate ? 1 : (now-start)/100
+        if(fraction>=1||now-last>=30){
+          displayed=fraction>=1||!from?target:interpolate(from,target,fraction)
+          exact.update(displayed)
+          render()
+          last=now
+        }
+        if(fraction<1) animation=requestAnimationFrame(draw)
+      }
+      if(immediate) draw()
+      else animation=requestAnimationFrame(draw)
     },
     dispose(){
+      freeze()
       ro.disconnect()
       ctrl.dispose()
-      scene.traverse(child=>{
-        if(child instanceof THREE.Mesh||child instanceof THREE.LineSegments){
-          child.geometry.dispose()
-          for(const material of [child.material].flat())material.dispose()
-        }
-      })
+      disposeMeshes(scene)
       sun.shadow.dispose()
       env.dispose()
       renderer.dispose()
@@ -135,50 +191,84 @@ function CameraView({online}:{online:boolean}){
   </div>
 }
 
-export function Viewport({status,online,visible,report,onBusy}:{status:Status|null,online:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
+export function Viewport({status,online,visible,pending,report,onBusy}:{status:Status|null,online:boolean,pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
   const [view,setView]=useState<'model'|'camera'>('model')
   const [wide,setWide]=useState(false)
   const [failed,setFailed]=useState(false)
-  const [loading,setLoading]=useState(false)
-  const [model,setModel]=useState<ModelData|null>(null)
-  const [showModel,setShowModel]=useState(false)
+  const [model,setModel]=useState<'idle'|'loading'|'ready'|'error'>('idle')
+  const [sync,setSync]=useState<'waiting'|'live'|'frozen'>('waiting')
+  const [attempt,retry]=useState(0)
   const el=useRef<HTMLDivElement>(null)
   const studio=useRef<ReturnType<typeof sceneSetup>|null>(null)
-  const current=useRef(0)
-  const synced=online&&status?.torso&&['arm_left','arm_right','gripper_left','gripper_right'].every(k=>fresh(status,k))
-  const active=showModel&&online?model:null
-  useEffect(()=>{
-    if(!online){ current.current++; setModel(null);setShowModel(false);setLoading(false);onBusy(false) }
-  },[online,onBusy])
-  useEffect(()=>{
-    if(!el.current||view!=='model')return
-    try {
-      studio.current=sceneSetup(el.current,active)
-      setFailed(false)
-    } catch {
-      if(active){setShowModel(false);setModel(null);report('无法解析机器人模型，已恢复外观示意')}
-      else setFailed(true)
-    }
+  const connected=online&&!!status&&!status.data.dry_run
+  // Loading belongs to the SSH session. A control-state change must never
+  // retrigger a failed model download or hide a stop diagnosis.
+  const canLoad=connected&&!failed
+  const sample=useMemo(()=>connected?measuredPose(status,performance.now()):null,[connected,status])
+
+  // The scene and orbit camera live across tab/view switches. Neither a camera
+  // switch nor a new status should start a second SDK download.
+  useLayoutEffect(()=>{
+    if(!el.current)return
+    try { studio.current=sceneSetup(el.current) }
+    catch { setFailed(true) }
     return ()=>{studio.current?.dispose();studio.current=null}
-  },[active,view,report])
-  useEffect(()=>{if(visible&&active&&status&&synced) studio.current?.update(status)},[status,active,view,synced,visible])
+  },[])
+  useLayoutEffect(()=>{
+    const scene=studio.current
+    if(!canLoad||!scene||status?.enabled)return
+    const controller=new AbortController()
+    const {signal}=controller
+    setModel('loading')
+    onBusy(true)
+    function fail(){
+      controller.abort()
+      setModel('error')
+      onBusy(false)
+      report('实时模型加载失败，当前显示外观示意。请检查 SDK 和连接后重试。')
+    }
+    // The SSH model channel has its own 45 s limit. Do not change the status
+    // watchdog or block the control UI forever if the IPC response is lost.
+    const timer=window.setTimeout(fail,50000)
+    async function load(){
+      try {
+        const data=await window.robot?.model()
+        if(!data)throw Error('模型未返回')
+        const result=await loadRobot(data,signal)
+        signal.throwIfAborted()
+        scene!.install(result)
+        setModel('ready')
+        onBusy(false)
+      } catch {
+        if(!signal.aborted)fail()
+      } finally {clearTimeout(timer)}
+    }
+    void load()
+    return ()=>{
+      clearTimeout(timer)
+      controller.abort()
+      if(studio.current===scene)scene.clearModel()
+      setModel('idle')
+      setSync('waiting')
+      onBusy(false)
+    }
+  },[canLoad,attempt,onBusy,report])
+  useLayoutEffect(()=>{
+    const scene=studio.current
+    if(!connected||model!=='ready'||!scene)return
+    const expire=()=>setSync(scene.freeze()?'frozen':'waiting')
+    if(!sample||sample.expires<=performance.now()){expire();return}
+    scene.update(sample.pose,sample.expires)
+    setSync('live')
+    const timer=window.setTimeout(expire,Math.max(0,sample.expires-performance.now()))
+    return ()=>clearTimeout(timer)
+  },[sample,model,connected])
   useEffect(()=>{
     const exit=(e:KeyboardEvent)=>{if(e.key==='Escape') setWide(false)}
     window.addEventListener('keydown',exit)
     return ()=>window.removeEventListener('keydown',exit)
   },[])
-  async function toggleModel(){
-    if(model){setShowModel(!showModel);return}
-    const id=++current.current
-    setLoading(true);onBusy(true)
-    try {
-      const result=await window.robot?.model()
-      if(id!==current.current)return
-      if(!result)throw Error()
-      setModel(result);setShowModel(true)
-    } catch { if(id===current.current)report('读取模型失败，请检查 SDK 的 r1pro_2026.urdf 与网格文件') }
-    finally {if(id===current.current){setLoading(false);onBusy(false)}}
-  }
+  const active=connected&&model==='ready'
   const velocity=fresh(status,'chassis')?status?.data.feedback.chassis:null
   return <section className={'stage panel'+(wide?' expanded':'')}>
     <div className="stage-header">
@@ -188,10 +278,16 @@ export function Viewport({status,online,visible,report,onBusy}:{status:Status|nu
       </div>
       <button aria-label={wide?'退出全屏':'放大视图'} className="icon-btn" onClick={()=>setWide(!wide)}>{wide?<Minimize/>:<Maximize/>}</button>
     </div>
-    {view==='model'? <div className="scene">
+    <div className="scene" hidden={view!=='model'}>
       <div className="canvas" ref={el}/>
-      <div className="scene-tag"><span className={'badge '+(active?(synced?'green':'amber'):'')}><Orbit/>{active?(synced?'关节同步':'姿态已冻结'):'外观示意'}</span>
-        {online&&<button disabled={loading||status?.enabled} onClick={toggleModel}>{loading?<LoaderCircle className="spin"/>:<Radio/>}{loading?'读取模型…':active?'返回示意':'加载实时模型'}</button>}</div>
+      <div className="scene-tag" role="status">
+        <span className={'badge '+(active?(sync==='live'?'green':'amber'):'')}>
+          {model==='loading'?<LoaderCircle className="spin"/>:active?<Radio/>:<Orbit/>}
+          {model==='loading'?'正在加载实时模型':!active?'外观示意':sync==='live'?'关节同步':
+            sync==='frozen'?'姿态已冻结':'外观示意 · 等待关节反馈'}
+        </span>
+        {connected&&model==='error'&&<button disabled={status.enabled||pending||status.data.state.mode!=='disarmed'} onClick={()=>retry(i=>i+1)}>重试加载模型</button>}
+      </div>
       {failed&&<div className="camera-empty">无法显示 3D，请检查 WebGL 支持</div>}
       <div className="viewport-tools">
         <button aria-label="放大" onClick={()=>studio.current?.zoom(1.15)}><Plus/></button>
@@ -199,7 +295,8 @@ export function Viewport({status,online,visible,report,onBusy}:{status:Status|nu
         <button aria-label="重置视角" onClick={()=>studio.current?.home()}><Scan/></button>
       </div>
       <div className="scene-help"><Mouse size={14}/> 拖动旋转 · 滚轮缩放</div>
-    </div>:<CameraView online={online&&visible}/>}
+    </div>
+    {view==='camera'&&<CameraView online={connected&&visible}/>}
     <div className="velocities">{['纵向速度','横向速度','角速度'].map((name,i)=>
       <div key={name}><div>{i===0?<ArrowUpDown size={14}/>:i===1?<ArrowLeftRight size={14}/>:<RotateCw size={14}/>}{name}</div><strong>{fmt(velocity&&[velocity.vx,velocity.vy,velocity.wz][i],2)}</strong> <small>{i===2?'rad/s':'m/s'}</small></div>)}</div>
   </section>

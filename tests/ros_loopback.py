@@ -58,8 +58,12 @@ def main():
         fb["arm_"+side] = dict(pos=[0.0]*7,vel=[0.0]*7)
         fb["gripper_"+side] = dict(pos=50.0)
     def tick(*cmd):
-        for k,v in fb.items():
-            b._receive(k, lambda x:x, v)
+        seconds, ns = divmod(time.monotonic_ns(), 10**9)
+        fb["chassis"]["stamp_s"] = seconds + ns*1e-9
+        msg = types.SimpleNamespace(header=types.SimpleNamespace(
+            stamp=types.SimpleNamespace(sec=seconds, nanosec=ns)))
+        for k, v in fb.items():
+            b._receive(k, lambda _, value=v: value, msg)
         g.tick(cmd)
         time.sleep(0.005)
     def status():
@@ -83,6 +87,26 @@ def main():
             else:
                 tick()
             assert g.enabled, events[-2:]
+        # Loss of a motion heartbeat must brake, even if status subscription
+        # and the controlling SSH session outlive the foreground UI.
+        for _ in range(100):
+            tick()
+            if status()["data"]["state"]["control_paused"]:
+                break
+        assert g.enabled and g.lock and status()["data"]["state"]["control_paused"]
+        assert status()["data"]["state"]["brake_requested"]
+        for i in range(70):
+            if i % 10 == 0:
+                tick(dict(op="park_ack",stamp=status()["stamp"]))
+            else:
+                tick()
+        assert g.enabled and status()["data"]["state"]["control_paused"]
+        for _ in range(40):
+            tick(dict(op="pulse",dir="stop",speed=.03,stamp=status()["stamp"]))
+            if not status()["data"]["state"]["control_paused"]:
+                break
+        assert g.enabled and not status()["data"]["state"]["control_paused"]
+        assert status()["data"]["state"]["brake_requested"] and not any(g.velocity)
         # An unrelated command source must revoke the session.
         conflict = helper.create_publisher(Bool, "/motion_target/brake_mode", 1)
         for _ in range(30):
@@ -92,7 +116,7 @@ def main():
             tick()
         assert not g.enabled and not b._pubs
         assert any("其他控制源" in e.get("message", "") for e in events), events[-2:]
-        print("PASS · local DDS graph, enable, command echoes, external publisher and disarm")
+        print("PASS · local DDS, enable, echoes, heartbeat pause, neutral recovery, conflict and release")
     finally:
         g.stop()
         helper.destroy_node()

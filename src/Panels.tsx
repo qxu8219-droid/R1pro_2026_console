@@ -1,8 +1,12 @@
 import {Activity, BatteryFull, Box, Bot, Cable, CheckCircle2, ChevronRight, CircleAlert, Cpu, FileDown, Gauge, Lock, MonitorPlay, Move3d, Radio, Rotate3D, ShieldCheck, SlidersHorizontal, Wifi, X} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
-import {feedbackNames,fmt,fresh,type Status,type Entry,type Login} from './protocol'
+import {JointFeedback} from './JointFeedback'
+import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type Group,type PausePhase} from './protocol'
 
-export function Device({s,host,demo,connect,simulate,diagnose}:{s:Status|null,host:string,demo:boolean,connect:()=>void,simulate:()=>void,diagnose:()=>void}){
+export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoints,onShowJoints}:{
+  s:Status|null,host:string,demo:boolean,simulate:()=>void,diagnose:()=>void,
+  group:Group,selectGroup:(g:Group)=>void,showJoints:boolean,onShowJoints:(v:boolean)=>void
+}){
   const b=fresh(s,'bms')?s?.data.feedback.bms:null
   const ok=(key:string)=>fresh(s,key)
   const systems=[
@@ -22,24 +26,27 @@ export function Device({s,host,demo,connect,simulate,diagnose}:{s:Status|null,ho
       <div className="electrical"><span>电压 <b>{fmt(b?.voltage)} V</b></span><span>电流 <b>{fmt(b?.current)} A</b></span></div>
     </section>
     <section className="panel side-panel systems">
-      <h2><Activity/>本体状态<button className="icon-btn push" onClick={diagnose} title="设备诊断" aria-label="查看设备诊断"><ChevronRight/></button></h2>
-      <div className="system-list">{systems.map(([label,Icon,healthy])=><div key={label}><Icon/>{label}
+      <h2 className="feedback-heading"><Activity/>
+        <button aria-pressed={showJoints} onClick={()=>onShowJoints(true)}>关节反馈</button>
+        <button aria-pressed={!showJoints} onClick={()=>onShowJoints(false)}>本体状态</button>
+      </h2>
+      {showJoints?<JointFeedback s={s} group={group} select={selectGroup}/>:<div className="system-list">{systems.map(([label,Icon,healthy])=><div key={label}><Icon/>{label}
         <span className={'push indicator '+(s?(healthy?'good':'warning'):'')}><i/>{s?(healthy?'在线':'异常'):'离线'}</span>
-      </div>)}</div>
+      </div>)}</div>}
       <div className="split-line"></div>
       <div className="system-end"><Radio/>遥控器<strong className="push">{s?.mode==null?'—':s.mode===5?'上位机 · 5':'模式 '+s.mode}</strong></div>
     </section>
     {s?<button className="panel alt-action" onClick={diagnose}><Cpu/>查看设备诊断<ChevronRight className="push"/></button>:
       <button className="panel alt-action" onClick={simulate}><MonitorPlay/>模拟练习<ChevronRight className="push"/></button>}
-    {!s&&<button className="mobile-connect" onClick={connect}>连接真机</button>}
   </aside>
 }
 
-export function Diagnostics({s,demo}:{s:Status|null,demo:boolean}){
-  const info=[['数据来源',!s?'未连接':demo?'本地模拟':'真机 · SSH'],['星海图 SDK',s?.sdk||'—'],['ROS 2',s?(s.data.ros.online?'在线':'离线'):'—'],['遥控器模式',s?.mode??'—'],['HDAS 诊断',s?.hdas==null?'无反馈':s.hdas===0?'正常':'异常 · '+s.hdas],['底盘故障',fresh(s,'faults')?s?.data.feedback.faults.active.length+' 项':'无反馈'],['控制权限',s?.enabled?'本机已使能':'只读']]
+export function Diagnostics({s,demo,pausePhase}:{s:Status|null,demo:boolean,pausePhase:PausePhase|null}){
+  const control=pausePhase==='requested'?'等待暂停确认':pausePhase?'已暂停，控制权保留':s?.enabled?'本机已使能':'只读'
+  const info=[['数据来源',!s?'未连接':demo?'本地模拟':'真机 · SSH'],['星海图 SDK',s?.sdk||'—'],['ROS 2',s?(s.data.ros.online?'在线':'离线'):'—'],['遥控器模式',s?.mode??'—'],['HDAS 诊断',s?.hdas==null?'无反馈':s.hdas===0?'正常':'异常 · '+s.hdas],['底盘故障',fresh(s,'faults')?s?.data.feedback.faults.active.length+' 项':'无反馈'],['控制权限',control]]
   return <div className="diagnostics">
     <section className="panel side-panel"><h2><ShieldCheck/>控制条件</h2>
-      <div className="diagnostic-note">{!s?'连接机器人后开始检查。':s.reason|| (s.enabled?'本机已使能，离开操控台将停控。':'反馈检查通过。使能前仍需确认现场安全。')}</div>
+      <div className="diagnostic-note">{!s?'连接机器人后开始检查。':s.reason|| (s.enabled?'返回操控台后须重新发出动作，按 Esc 可停止并释放控制。':'反馈检查通过。使能前仍需确认现场安全。')}</div>
       {info.map(([name,val])=><div className="detail" key={name}>{name}<b>{val}</b></div>)}
       <p className="muted">控制权仅在桌面端之间互斥。请先退出其他遥操作或导航任务。</p>
     </section>

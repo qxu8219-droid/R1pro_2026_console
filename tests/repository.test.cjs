@@ -17,6 +17,7 @@ test('prevent direct main pushes, deleting main and rewriting tags',()=>{
 test('block private settings, credentials and hardware data even when force-staged',()=>{
   inspect('configs/robot.example.json',Buffer.from('192.0.2.10'))
   for(const path of ['configs/local/robot.json','recordings/image.png','dist/index.html','dump.mcap','signing.pfx',
+    'r1-console-1700000000000.txt','data/r1-console-1700000000000.txt',
     'configs/site.local.json','test.local.yaml','.local/test.md','app.keystore','test.mobileprovision']) {
     assert.throws(()=>inspect(path,Buffer.alloc(0)))
   }
