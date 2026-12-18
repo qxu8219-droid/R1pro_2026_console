@@ -1398,6 +1398,18 @@ class GuardTests(unittest.TestCase):
         self.arm()
         self.command("ee", arm="left", axis="z", mm=-5)
         self.assertGreaterEqual(self.guard.jog.duration, 2.1875*5/7.5)
+        self.assertEqual(self.out[-1]["data"]["ee_step"]["speed_mm_s"], 7.5)
+
+    def test_ee_invalid_speed_never_reaches_the_arm(self):
+        for speed in (0, .03, -15, 12, 30.1, "30", None, True, math.nan, math.inf):
+            with self.subTest(speed=speed):
+                self.command("arm")
+                self.assertTrue(self.guard.enabled)
+                self.command("ee", arm="right", axis="y", mm=100, speed_mm_s=speed)
+                self.assertFalse(self.guard.enabled)
+                self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+                self.guard.tick()
+        self.ik.plan.assert_not_called()
 
     def test_ee_wrong_model_or_missing_pair_fails_before_first_command(self):
         for problem in ("absolute", "missing", "age", "skew", "bad_pos", "empty_stamp"):

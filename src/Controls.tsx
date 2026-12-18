@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {ArrowDown,ArrowLeft,ArrowRight,ArrowUp,RotateCcw,RotateCw,LockKeyhole,UnlockKeyhole,Square,SlidersHorizontal,Minus,Plus,Keyboard,ChevronsLeftRight,ChevronsRightLeft} from 'lucide-react'
-import {angular,chassisStationary,degrees,directionNames,fmt,fresh,maxEeStepMm,speedLevels,validEeStep,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis,type PausePhase} from './protocol'
+import {angular,chassisStationary,degrees,directionNames,eeSpeedLevels,fmt,fresh,maxEeStepMm,speedLevels,validEeStep,withinLimits,precisionReady,type Direction,type Command,type EeSpeed,type Side,type Status,type Axis,type PausePhase} from './protocol'
 
 const pad=[
   ['q','turn_left', RotateCcw],['w','forward',ArrowUp],['e','turn_right',RotateCw],
@@ -17,6 +17,13 @@ type Props={
 }
 function Choice({values,step,onChange,unit,disabled}:{values:number[],step:number,onChange:(v:number)=>void,unit:string,disabled:boolean}){
   return <div className="choices">{values.map(v=><button key={v} disabled={disabled} className={step===v?'selected':''} onClick={()=>onChange(v)}>{v}{unit}</button>)}</div>
+}
+function SpeedChoices<T extends number>({label,levels,value,onChange,disabled}:{
+  label:string,levels:readonly T[],value:T,onChange:(v:T)=>void,disabled:boolean
+}){
+  return <div className="choices" role="group" aria-label={label}>{levels.map((v,k)=>
+    <button key={v} disabled={disabled} aria-pressed={value===v} className={value===v?'selected':''}
+      onClick={()=>onChange(v)}>{['低速','中速','高速'][k]}</button>)}</div>
 }
 function Millimetres({label,value,change,min,max,disabled}:{
   label:string,value:string,change:(v:string)=>void,min:number,max:number,disabled:boolean
@@ -51,8 +58,9 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
   </div>
 }
 const axes = [['x','前','后'],['y','左','右'],['z','上','下']] as const
-function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
+function EndEffector({s,side,canMove,onStep,disabled,waitingReference,speed,onSpeed}:{
   s:Status|null,side:Side,canMove:boolean,onStep:Props['onStep'],disabled:boolean,waitingReference:boolean
+  speed:EeSpeed,onSpeed:(v:EeSpeed)=>void
 }){
   const [input,setInput]=useState('5')
   const key=`ee_${side}` as const
@@ -63,13 +71,17 @@ function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
   const mm=Number(input)
   const valid=mm>0&&validEeStep(mm)
   function move(axis:Axis,sign:number){
-    if(canMove&&supported&&valid&&!reason)onStep({op:'ee',axis,arm:side,mm:sign*mm})
+    if(canMove&&supported&&valid&&!reason)onStep({op:'ee',axis,arm:side,mm:sign*mm,speed_mm_s:speed})
   }
   return <div className="end-effector">
     <div className="small-heading">末端坐标<span className="muted">底盘坐标系 · mm</span></div>
     <div className="xyz">{axes.map(([axis],i)=><div key={axis}>
       <span>{axis.toUpperCase()}</span>{supported?fmt(measured.pos[i]*1000):'—'}</div>)}</div>
     <Millimetres label="位移步长" min={1} max={maxEeStepMm} value={input} change={setInput} disabled={disabled}/>
+    <div className="ee-speed">
+      <div className="small-heading">末端峰值速度<span className="number">{speed} mm/s</span></div>
+      <SpeedChoices label="末端速度" levels={eeSpeedLevels} value={speed} onChange={onSpeed} disabled={disabled}/>
+    </div>
     <div className="axis-buttons" key={disabled?'locked':'ready'}>{axes.map(([axis,positive,negative])=>
       <div key={axis}>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,-1)}><Minus/>{negative}</button>
@@ -85,6 +97,7 @@ export function Controls(p:Props) {
   const [joint,setJoint]=useState(1)
   const [step,setStep]=useState(1)
   const [grip,setGrip]=useState(5)
+  const [eeSpeed,setEeSpeed]=useState<EeSpeed>(eeSpeedLevels[0])
   const [input,setInput]=useState('50')
   const mm=Number(input)
   const valid=Number.isInteger(mm)&&mm>=10&&mm<=300
@@ -117,7 +130,7 @@ export function Controls(p:Props) {
       <div className="drive-mode">{['按住移动','距离步进'].map((v,k)=>
         <button key={v} disabled={locked} aria-pressed={distance===!!k} onClick={()=>p.onDistance(!!k)}>{v}</button>)}</div>
       <div className="small-heading">移动速度<span className="number">{fmt(p.speed,2)} m/s</span></div>
-      <div className="choices">{speedLevels.map((v,k)=><button key={v} disabled={locked} className={i===k?'selected':''} onClick={()=>p.onSpeed(v)}>{['低速','中速','高速'][k]}</button>)}</div>
+      <SpeedChoices label="底盘速度" levels={speedLevels} value={p.speed} onChange={p.onSpeed} disabled={locked}/>
       {distance?<Millimetres label="目标距离" value={input} change={setInput} min={10} max={300} disabled={locked}/>:
         <div className="muted rotation">转动速度 <span>{fmt(angular[i],2)} rad/s</span></div>}
       <div className="pad" key={actionKey}>
@@ -149,7 +162,8 @@ export function Controls(p:Props) {
       <div className="muted usage">{distance?(valid?'单击走一步 · 按速度反馈估算距离':'请输入 10–300 之间的整数。'):<><Keyboard/>按住移动，松开停止</>}</div>
     </div>:<>
       <div className="choices">{(['left','right'] as Side[]).map(key=><button key={key} disabled={locked} className={side===key?'selected':''} onClick={()=>p.onSide(key)}>{key==='left'?'左':'右'}{tool==='夹爪'?'夹爪':'臂'}</button>)}</div>
-      {tool==='末端'?<EndEffector s={s} side={side} canMove={canMove} onStep={p.onStep} disabled={locked} waitingReference={waitingReference}/>:
+      {tool==='末端'?<EndEffector s={s} side={side} canMove={canMove} onStep={p.onStep} disabled={locked}
+        waitingReference={waitingReference} speed={eeSpeed} onSpeed={setEeSpeed}/>:
       tool==='机械臂'? <div className="joints">
         <div className="small-heading">选择关节<span className="muted">当前角度</span></div>
         <div className="joint-grid">{Array.from({length:7},(_,j)=><button key={j} disabled={locked} className={joint===j+1?'selected':''} onClick={()=>setJoint(j+1)}>J{j+1} <strong>{arm?fmt(degrees(arm[j]))+'°':'—'}</strong></button>)}</div>

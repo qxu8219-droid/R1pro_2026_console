@@ -310,6 +310,11 @@ async function main(){
     await click('末端')
     const waitingReference=page.getByText('等待关节保持目标与反馈稳定。',{exact:true})
     const eeControls=page.locator('.controls')
+    await click('高速')
+    await click('底盘')
+    assert.ok(await button('中速').evaluate(el=>el.classList.contains('selected')))
+    await click('末端')
+    assert.equal(await button('高速').getAttribute('aria-pressed'),'true')
     await page.evaluate(()=>{
       const f=window.fixture
       f.status.data.ee_step.reference_ready={left:false,right:true}
@@ -332,6 +337,7 @@ async function main(){
     assert.equal(await calls('ee'),0,'a fresh reference must not start motion automatically')
     assert.equal(await calls('stop'),0)
     await click('上')
+    assert.equal(await page.evaluate(()=>window.fixture.commands.findLast(c=>c.op==='ee').speed_mm_s),30)
     await page.evaluate(()=>{
       const f=window.fixture
       const {stamp}=f.commands.findLast(c=>c.op==='ee')
@@ -356,6 +362,7 @@ async function main(){
     }
     await planUp()
     const planningCount=await calls('ee')
+    assert.ok(await button('低速').isDisabled())
     const planningPulse=await calls('pulse')
     assert.match(await feedback.innerText(),/左臂末端 Z.*5 mm/)
     assert.doesNotMatch(await feedback.innerText(),/侧偏|0%|到位/)
@@ -366,7 +373,7 @@ async function main(){
     assert.ok(await button('停止并释放控制').isEnabled())
     await elapse(160)
     const pulses=await page.evaluate(n=>window.fixture.commands.filter(c=>c.op==='pulse').slice(n),planningPulse)
-    assert.ok(pulses.length>0&&pulses.every(c=>c.dir==='stop'))
+    assert.ok(pulses.length>0&&pulses.every(c=>c.dir==='stop'&&c.speed===.06))
     await page.evaluate(()=>{
       const f=window.fixture
       const {stamp}=f.commands.findLast(c=>c.op==='ee')

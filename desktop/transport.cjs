@@ -22,7 +22,8 @@ function validateCommand(c) {
     Number.isInteger(c.mm) && c.mm >= 10 && c.mm <= 300 && [0.03,0.06,0.1].includes(c.speed)
   if (c.arm !== 'left' && c.arm !== 'right') return false
   if (c.op === 'ee') return ['x','y','z'].includes(c.axis) &&
-    Number.isInteger(c.mm) && c.mm !== 0 && Math.abs(c.mm) <= 200
+    Number.isInteger(c.mm) && c.mm !== 0 && Math.abs(c.mm) <= 200 &&
+    (c.speed_mm_s === undefined || [7.5,15,30].includes(c.speed_mm_s))
   if (!Number.isInteger(c.delta)) return false
   if (c.op === 'grip') return [2, 5, 10].includes(Math.abs(c.delta))
   return c.op === 'jog' && [1, 2, 5].includes(Math.abs(c.delta)) &&

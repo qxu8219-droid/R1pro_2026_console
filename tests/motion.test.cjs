@@ -83,6 +83,25 @@ test('Simulation accepts signed 200 mm steps and rejects invalid magnitudes',()=
   }
 })
 
+test('End-effector speed is independent of chassis pulses and fixed for the step',()=>{
+  const ee={op:'ee',axis:'y',arm:'right',mm:-200}
+  for(const speed_mm_s of [0,.06,45,'30',null,NaN]){
+    assert.equal(motionBusy(simulate(start(),{...ee,speed_mm_s},0)),false)
+  }
+  for(const [speed_mm_s,ms] of [[7.5,58333.333],[15,29166.667],[30,14583.333]]){
+    const running=simulate(start(),{...ee,speed_mm_s},0)
+    assert.ok(Math.abs(running.exercise.duration-ms)<.01)
+    const mid=simulate(running,{...pulse,speed:.1},running.exercise.duration/2)
+    assert.equal(mid.data.ee_step.speed_mm_s,speed_mm_s)
+    assert.equal(mid.data.ee_step.displacement_mm,-100)
+    const done=simulate(mid,pulse,running.exercise.duration)
+    assert.equal(done.data.ee_step.status,'done')
+    assert.equal(done.data.ee_step.displacement_mm,-200)
+  }
+  const short=simulate(start(),{...ee,mm:1,speed_mm_s:30},0)
+  assert.equal(short.exercise.duration,700)
+})
+
 test('Precision buttons reject stale motion feedback before sending',()=>{
   const {precisionReady}=require('../src/protocol.ts')
   const s=start()

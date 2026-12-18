@@ -12,13 +12,18 @@ from test_kinematics import START, fixture, load, np
 class ContinuityTests(unittest.TestCase):
     def test_large_joint_travel_is_time_scaled_and_can_settle_after_jitter(self):
         ik = load(fixture())
-        for q, axis, mm, period in [
-            (START[:3]+[-.20]+START[4:], "x", -5, .020),
-            ([.395,1.425,.03,.153,-.379,.497,-.164], "z", -20, .022),
-            (START, "x", 200, .020),
-            (START, "y", -200, .020),
+        for q, axis, mm, period, speed in [
+            (START[:3]+[-.20]+START[4:], "x", -5, .020, 7.5),
+            ([.395,1.425,.03,.153,-.379,.497,-.164], "z", -20, .022, 7.5),
+            ([.395,1.425,.03,.153,-.379,.497,-.164], "z", -20, .022, 30),
+            (START, "x", 200, .020, 7.5),
+            (START, "x", 200, .020, 15),
+            (START, "x", 200, .020, 30),
+            (START, "y", -200, .020, 7.5),
+            (START, "y", -200, .020, 15),
+            (START, "y", -200, .020, 30),
         ]:
-            with self.subTest(axis=axis, mm=mm, period=period):
+            with self.subTest(axis=axis, mm=mm, period=period, speed=speed):
                 b, events = FakeROS(), []
                 with patch.object(guard, "ArmKinematics", return_value=ik):
                     g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda:b.now, b.advance, Mock(),
@@ -28,20 +33,27 @@ class ContinuityTests(unittest.TestCase):
                 b.fb["ee_left"]["pos"] = origin.copy()
                 g.tick()
                 g.tick([dict(op="arm", stamp=g.serial)])
-                g.tick([dict(op="ee", arm="left", axis=axis, mm=mm, stamp=g.serial)])
+                g.tick([dict(op="ee", arm="left", axis=axis, mm=mm, speed_mm_s=speed, stamp=g.serial)])
                 job = g.jog
                 self.assertIsNotNone(job, events[-1].get("message"))
                 self.assertGreater(guard.separation(q,job.target),math.radians(5))
-                self.assertGreaterEqual(job.duration, 2.1875 * abs(mm) / 7.5)
+                self.assertGreaterEqual(job.duration, 2.1875 * abs(mm) / speed)
+                if abs(mm) == 200:
+                    self.assertAlmostEqual(job.duration, {7.5:58.333, 15:29.167, 30:14.583}[speed], places=3)
+                # The long reverse move follows the command four ticks (80 ms) later.
+                lag = [q] * (3 if mm == -200 else 0)
                 for _ in range(math.ceil(job.duration / guard.PERIOD) + 40):
                     b.advance(period)
-                    b.fb["arm_left"]["pos"] = job.last.copy()
-                    b.fb["ee_left"]["pos"] = ik.tip_position("left",job.last,b.sample["torso"])
+                    lag.append(job.last.copy())
+                    measured = lag.pop(0)
+                    b.fb["arm_left"]["pos"] = measured
+                    b.fb["ee_left"]["pos"] = ik.tip_position("left",measured,b.sample["torso"])
                     g.tick([dict(op="pulse", stamp=g.serial, dir="stop", speed=.03)])
                     if g.jog is None:
                         break
                 self.assertTrue(g.enabled)
                 self.assertEqual(g.completed["ee_step"]["status"], "done")
+                self.assertEqual(g.completed["ee_step"]["speed_mm_s"], speed)
                 self.assertAlmostEqual(g.completed["ee_step"]["displacement_mm"],mm,delta=.05)
                 history = [q]*4 + [m[2] for m in b.sent if m[0]=="arm"]
                 self.assertEqual(history[4], q)

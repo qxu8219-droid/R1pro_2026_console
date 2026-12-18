@@ -412,6 +412,9 @@ test('Bounded distance and Cartesian commands only allow explicit axes, steps an
     assert.equal(validateCommand(c),true)
   for(const mm of [-200,-21,-1,1,20,21,199,200])assert.equal(validateCommand({...ee,mm}),true)
   for(const mm of [-201,0,1.2,201,'3'])assert.equal(validateCommand({...ee,mm}),false)
+  for(const speed_mm_s of [7.5,15,30])assert.ok(validateCommand({...ee,speed_mm_s}))
+  for(const speed_mm_s of [0,.03,-15,12,30.1,'30',true,null,NaN,Infinity])
+    assert.equal(validateCommand({...ee,speed_mm_s}),false)
   for(const c of [{...step,mm:0},{...step,mm:301},{...step,mm:10.5},{...step,dir:'turn_left'},
     {...step,speed:.4},{...step,dir:'stop'},
     {...ee,axis:'roll'},{...ee,arm:'both'},{...ee,stamp:null}])assert.equal(validateCommand(c),false)

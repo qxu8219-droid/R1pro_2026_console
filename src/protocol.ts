@@ -10,7 +10,9 @@ export type Group = Side|'torso'
 export type Axis = 'x'|'y'|'z'
 export type Translation = Exclude<Direction,'turn_left'|'turn_right'|'stop'>
 export type Travel = {op:'step', dir:Translation, mm:number, speed:number}
-export type EndMove = {op:'ee', arm:Side, axis:Axis, mm:number}
+export const eeSpeedLevels = [7.5,15,30] as const
+export type EeSpeed = typeof eeSpeedLevels[number]
+export type EndMove = {op:'ee', arm:Side, axis:Axis, mm:number, speed_mm_s:EeSpeed}
 export type JointMove = {op:'jog',arm:Side,joint:number,delta:number}
 export type StepOp = 'step'|'ee'|'jog'|'grip'
 type Motion = {active:boolean,status:'idle'|'planning'|'running'|'holding'|'incomplete'|'done',progress:number}
@@ -38,7 +40,7 @@ export type Status = {
     joint_limits: Partial<Record<Group,Bounds>>,
     arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number,traveled_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
-    ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string,
+    ee_step:Motion & {arm?:Side,mm?:number,speed_mm_s?:EeSpeed,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string,
       reference_ready?:Record<Side,boolean>},
     grip:{active:boolean,until?:number}
   }
@@ -141,7 +143,7 @@ function exerciseFrame(s:Status, now:number) {
     s.data.arm_jog={...phase,arm:cmd.arm,joint:cmd.joint,delta_deg:cmd.delta}
   }else if(cmd.op==='ee'){
     f[`ee_${cmd.arm}`].pos['xyz'.indexOf(cmd.axis)]=from+cmd.mm*progress/1000
-    s.data.ee_step={...phase,arm:cmd.arm,axis:cmd.axis,mm:cmd.mm,displacement_mm:cmd.mm*progress,reason:''}
+    s.data.ee_step={...phase,arm:cmd.arm,axis:cmd.axis,mm:cmd.mm,speed_mm_s:cmd.speed_mm_s,displacement_mm:cmd.mm*progress,reason:''}
   }else{
     const v=140*u**3*(1-u)**3*cmd.mm/duration
     f.chassis={vx:cmd.dir==='forward'?v:cmd.dir==='back'?-v:0,
@@ -175,10 +177,15 @@ export function simulate(s:Status,c:Command,now=performance.now()):Status {
       g.pos=Math.max(0,Math.min(100,g.pos+c.delta))
     }else{
       if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s
-      if(c.op==='ee'&&!validEeStep(c.mm))return s
+      if(c.op==='ee'){
+        // Requests from before the speed selector used the low setting.
+        const {speed_mm_s=eeSpeedLevels[0]}=c
+        if(!validEeStep(c.mm)||!eeSpeedLevels.includes(speed_mm_s))return s
+        c={...c,speed_mm_s}
+      }
       const d=c.op==='jog'?toRadians(Math.abs(c.delta)):0
       const duration=c.op==='step'?Math.max(750,2.1875*c.mm/c.speed):
-        c.op==='ee'?Math.max(700,2.1875*1000*Math.abs(c.mm)/7.5):
+        c.op==='ee'?Math.max(700,2.1875*1000*Math.abs(c.mm)/c.speed_mm_s):
         1000*Math.max(.7,2.1875*d/.15,Math.sqrt(7.514*d/.5),Math.cbrt(52.5*d/2.5))
       const from=c.op==='jog'?f[`arm_${c.arm}`].pos[c.joint-1]:
         c.op==='ee'?f[`ee_${c.arm}`].pos['xyz'.indexOf(c.axis)]:0

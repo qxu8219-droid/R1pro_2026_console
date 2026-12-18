@@ -366,7 +366,7 @@ function App(){
     }
     const name=c.arm==='left'?'左':'右'
     if(c.op==='ee'){
-      log(`请求${name}臂末端 ${c.axis.toUpperCase()} ${c.mm>0?'+':''}${c.mm} mm`)
+      log(`请求${name}臂末端 ${c.axis.toUpperCase()} ${c.mm>0?'+':''}${c.mm} mm · 峰值上限 ${c.speed_mm_s} mm/s`)
     }else log(name+(c.op==='grip'?'夹爪开度':'臂 J'+c.joint)+' 请求 '+(c.delta>0?'+':'')+c.delta+(c.op==='grip'?'%':'°'))
   }
   function selectTool(t:Tool){

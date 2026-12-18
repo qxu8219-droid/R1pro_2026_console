@@ -24,6 +24,7 @@ MAX_STAMP_AGE = 0.45
 MAX_PULSE_AGE = 0.35
 LINK_TIMEOUT = 1.5  # No acknowledged status on the SSH return path.
 TURN_SPEED = {0.03: 0.1, 0.06: 0.2, 0.1: 0.3}
+EE_SPEEDS_MM_S = (7.5, 15, 30)
 DIRECTIONS = {
     "stop": (0, 0, 0), "forward": (1, 0, 0), "back": (-1, 0, 0),
     "left": (0, 1, 0), "right": (0, -1, 0),
@@ -255,9 +256,9 @@ class Jog:
             self.last_fresh = now
             self.command_fraction = 0.
             self.lateral_warned = self.progress_warned = False
-            # A septic ramp peaks at 2.1875 times average speed. Bound the
-            # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
-            self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5,
+            # The septic reference peaks at 2.1875 times average speed.
+            # Joint derivative bounds can only lengthen the selected ramp.
+            self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / fields["speed_mm_s"],
                                 path.duration(JOG_SPEED, JOG_ACCEL, JOG_JERK))
             # Wall time can outpace the bounded trajectory clock. Allow
             # scheduling jitter, but never chase a stalled arm indefinitely.
@@ -521,7 +522,7 @@ class Jog:
         self.last = pose
         if initial and self.path is not None:
             index = max(range(7), key=lambda i: abs(self.offset[i]))
-            send(event("info", f"开始末端位移 · 目标关节变化最大为 J{index+1} "
+            send(event("info", f"开始末端位移 · 峰值上限 {self.fields['speed_mm_s']:g} mm/s · 目标关节变化最大为 J{index+1} "
                        f"{math.degrees(self.offset[index]):+.2f}°，规划 {self.duration:.2f} s"))
             x, y, z = self.path.reference_delta_mm
             send(event("info", f"末端首帧沿用保持目标 · 保持参考相对实测 X {x:+.2f}、Y {y:+.2f}、Z {z:+.2f} mm"))
@@ -931,6 +932,9 @@ class Guard:
             axis, mm = cmd.get("axis"), cmd.get("mm")
             if axis not in ("x", "y", "z") or not valid_ee_step(mm):
                 raise Rejected("末端步进参数无效")
+            speed = cmd.get("speed_mm_s", EE_SPEEDS_MM_S[0])
+            if not number(speed) or speed not in EE_SPEEDS_MM_S:
+                raise Rejected("末端速度档位无效")
             if self.ik.reason:
                 return self.ik.reason, (side, start, torso, None, now, expires)
             ee_start = ee_position(sample, side)
@@ -949,7 +953,7 @@ class Guard:
                 reference = holding_reference(sample, side, limits)
             except IKPlanRejected as exc:
                 return str(exc), basis
-            fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0., lateral_mm=0.)
+            fields = dict(arm=side, axis=axis, mm=mm, speed_mm_s=speed, displacement_mm=0., lateral_mm=0.)
             self.pending_ee = PendingEE(cmd.copy(), basis, reference, limits, fields)
             self.ik_flight = self.executor.submit(self.ik.plan, side, start.copy(), axis, mm,
                                                   torso.copy(), reference["pos"].copy(), limits.copy())
