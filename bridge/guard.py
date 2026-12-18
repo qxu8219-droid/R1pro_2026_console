@@ -170,9 +170,26 @@ def matched_tip(sample, side, kinematics, at_rest=False):
     return pair
 
 
+def holding_reference(sample, side, limits, planned=None):
+    """Only a fresh, stationary motor output can define the command origin."""
+    ref = sample.get("arm_reference", {}).get(side)
+    if (not isinstance(ref, dict) or not vector(ref.get("pos"), 7)
+            or not number(ref.get("age")) or not 0 <= ref["age"] < .05
+            or not number(ref.get("stamp")) or ref["stamp"] <= 0
+            or not number(ref.get("skew_ms")) or not 0 <= ref["skew_ms"] <= 10):
+        raise IKPlanRejected("未取得同步且稳定的关节保持目标，请检查运控反馈并等待手臂静止")
+    if not all(lo <= q <= hi for q, (lo, hi) in zip(ref["pos"], limits)):
+        raise IKPlanRejected("关节保持参考超出限位，请检查运控")
+    if planned is not None and (ref["stamp"] < planned["stamp"]
+            or separation(ref["pos"], planned["pos"]) > 1e-6):
+        raise IKPlanRejected("起步前保持目标已变化，已取消本步")
+    return dict(pos=ref["pos"].copy(), stamp=ref["stamp"], age=ref["age"])
+
+
 class Jog:
     """Synchronized joint trajectory for both a single axis and a solved end pose."""
-    def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None, ik=None):
+    def __init__(self, side, start, target, limits, torso, now, fields, ee_start=None, ik=None,
+                 path=None, reference=None, request_stamp=None):
         if not vector(target, 7):
             raise Rejected("机械臂目标无效")
         for q, goal, (lo, hi) in zip(start, target, limits):
@@ -183,6 +200,7 @@ class Jog:
             raise Rejected("单关节位移无效或超过 5°")
         self.side, self.torso, self.limits = side, torso, limits
         self.start, self.target, self.last = start, target, start
+        self.path, self.reference, self.request_stamp = path, reference, request_stamp
         self.offset = [b - a for a, b in zip(start, target)]
         self.started = self.last_tick = now
         self.elapsed = self.progress = 0.0
@@ -195,6 +213,9 @@ class Jog:
         self.key = "ee_step" if ee_start is not None else "arm_jog"
         self.axis_goal = None
         if ee_start is not None:
+            if path is None or reference is None or path.command(0) != reference["pos"]:
+                raise Rejected("末端起点与保持目标不一致")
+            self.last = reference["pos"].copy()
             self.ee_start = ee_start
             self.axis = "xyz".index(fields["axis"])
             self.axis_goal = ee_start[self.axis] + fields["mm"] / 1000
@@ -212,7 +233,8 @@ class Jog:
             self.lateral_warned = self.progress_warned = False
             # A septic ramp peaks at 2.1875 times average speed. Bound the
             # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
-            self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5)
+            self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5,
+                                path.duration(JOG_SPEED, JOG_ACCEL, JOG_JERK))
 
     def leading_at_goal(self, along):
         # Feedback can enter the target band well before the ramp finishes.
@@ -252,7 +274,10 @@ class Jog:
         # Always check the latest actual point, even when pairing selects a
         # slightly older measurement. Never use FK as a substitute for feedback.
         if along < -tolerance:
-            raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm")
+            if self.commanded and self.hold_pose is None:
+                self.hold_pose = self.last.copy()
+            raise Rejected(f"末端反向 · {label} · 反向 {-along:.2f} mm > {tolerance:.2f} mm，"
+                           f"参考进度 {self.command_fraction*abs(mm):.2f} mm，Z 变化 {delta[2]:+.2f} mm")
         if along > abs(mm) + tolerance:
             # Never turn an out-of-bounds reading into a farther target.
             if self.commanded and self.hold_pose is None:
@@ -284,6 +309,21 @@ class Jog:
         paired = 1000 * (pair["point"][self.axis] - self.ee_start[self.axis]) * (1 if mm > 0 else -1)
         return (along, paired), self.leading_at_goal(along), notices
 
+    def holding_pose(self, pos):
+        # The reference difference belongs to this step, never to a later one.
+        pose = list(pos) if self.path is None else [v+d for v, d in zip(pos, self.path.bias)]
+        if not all(lo <= v <= hi for v, (lo, hi) in zip(pose, self.limits)):
+            raise Rejected("保持目标超出关节限位")
+        return pose
+
+    def tracking_error(self, command, pos):
+        # The static difference must not hide a dynamic tracking error.
+        absolute = separation(command, pos)
+        if self.path is None:
+            return absolute
+        expected = [q-d for q, d in zip(command, self.path.bias)]
+        return max(absolute, separation(expected, pos))
+
     def settle_hold(self, bridge, sample, now, distances, ahead, close, notices, send):
         """Latch once, then monitor the real arm independently of the ramp."""
         fb = sample["data"]["feedback"]["arm_" + self.side]
@@ -299,16 +339,16 @@ class Jog:
             else:
                 j = self.fields["joint"] - 1
                 past_goal = (pos[j] - self.target[j]) * self.offset[j] >= 0
-            self.hold_pose = self.last.copy() if ahead or past_goal else list(pos)
+            self.hold_pose = self.last.copy() if ahead or past_goal else self.holding_pose(pos)
             self.hold_started = now
             self.settle_frames = None
             self.settled = self.goal_frames = 0
         elapsed = now - self.hold_started
         # Check motion relative to the fixed hold independently of the goal.
         moving = max(map(abs, fb["vel"])) >= .05
-        hold_error = separation(pos, self.hold_pose)
+        hold_error = self.tracking_error(self.hold_pose, pos)
         if pair is not None:
-            hold_error = max(hold_error, separation(pair["pos"], self.hold_pose))
+            hold_error = max(hold_error, self.tracking_error(self.hold_pose, pair["pos"]))
         if elapsed >= .20 and hold_error > math.radians(.3):
             raise Rejected(f"保持后关节偏离固定目标 · 最大偏差 {math.degrees(hold_error):.3f}° > 0.300°")
         point = ee_position(sample, self.side) if pair is not None else None
@@ -374,20 +414,26 @@ class Jog:
         fb = sample["data"]["feedback"]["arm_" + self.side]
         pos = fb["pos"]
         if (not vector(fb.get("vel"), 7) or max(map(abs, fb["vel"])) > 0.40
-                or separation(self.last, pos) > (0.035 if self.commanded else 0.0015)):
+                or (self.tracking_error(self.last, pos) > .035 if self.commanded
+                    else separation(self.start, pos) > .0015)):
             raise Rejected("关节跟踪异常")
         if not all(lo <= q <= hi for q, (lo, hi) in zip(pos, self.limits)):
             raise Rejected("关节反馈超出限位，无法保持")
         # Do not catch up after a delayed tick. The timeout runs on real time.
         dt = min(PERIOD, now - self.last_tick)
         self.last_tick = now
-        self.elapsed += dt
+        # Start the EE ramp only after publishing the unchanged servo target.
+        if self.path is None or self.commanded:
+            self.elapsed += dt
         u = min(1.0, self.elapsed / self.duration)
         h = min(u, 1 - u)
         scale = h**4 * (35 - h * (84 - h * (70 - 20 * h)))
         if u > .5:
             scale = 1 - scale
-        pose = [a + d * scale for a, d in zip(self.start, self.offset)]
+        pose = (self.path.command(scale) if self.path is not None
+                else [a + d * scale for a, d in zip(self.start, self.offset)])
+        if not vector(pose, 7) or not all(lo <= q <= hi for q, (lo, hi) in zip(pose, self.limits)):
+            raise Rejected("关节指令无效或超出限位")
         if dt < 0 or (self.hold_pose is None and separation(pose, self.last) > dt * JOG_SPEED + 1e-12):
             raise Rejected("单帧关节变化超过速度限制")
         if self.axis_goal is None:
@@ -408,6 +454,16 @@ class Jog:
             if end >= deadline or end - now > PERIOD or oldest + end - now >= .10:
                 raise Rejected("末端复核超时，已放弃本帧目标")
             pair = sample["aligned"][self.side]
+            if not self.commanded:
+                reason = readiness(sample, False)
+                if reason:
+                    raise Rejected(reason)
+                if (separation(sample["torso"], self.torso) > .0015
+                        or math.dist(ee_position(sample, self.side), self.ee_start) > .0005):
+                    raise Rejected("末端起步前姿态发生变化")
+                ref = holding_reference(sample, self.side, self.limits, self.reference)
+                if ref["age"] + (end-now) >= .05:
+                    raise IKPlanRejected("首帧保持目标已过期")
             close = (close and all(abs(value - abs(self.fields["mm"])) <= self.tolerance for value in distances)
                      and separation(pair["pos"], self.target) < math.radians(.3))
             if self.hold_pose is not None or ahead or now - self.started > self.duration + .6:
@@ -415,9 +471,13 @@ class Jog:
             self.command_fraction = scale
         elif self.hold_pose is not None or now - self.started > self.duration + .6:
             return self.settle_hold(bridge, sample, now, None, False, close, notices, send)
-        self.commanded = True
+        initial = not self.commanded
         bridge.arm(self.side, pose, JOG_SPEED)
+        self.commanded = True
         self.last = pose
+        if initial and self.path is not None:
+            x, y, z = self.path.reference_delta_mm
+            send(event("info", f"末端首帧沿用保持目标 · 保持参考相对实测 X {x:+.2f}、Y {y:+.2f}、Z {z:+.2f} mm"))
         # Emit only after all safety checks and the publication succeeded.
         if notices:
             send(event("warn", " · ".join(notices)))
@@ -448,24 +508,24 @@ class Jog:
         age = data["ros"]["feedback_age_s"][key]
         if (not vector(pos, 7) or not number(age) or not 0 <= age < .10
                 or not sample.get("frames", {}).get(key)
-                or separation(pos, self.last) > 0.035
+                or self.tracking_error(self.last, pos) > 0.035
                 or not all(lo <= p <= hi for (lo, hi), p in zip(self.limits, pos))):
             # Do not chase an implausible reading during cancellation.
             return False
         # During cancellation subsequent observations may invalidate a hold,
         # but must never move its setpoint. Preserve any existing anchor.
         if self.hold_pose is None:
-            anchor = pos
+            anchor = None
             if self.axis_goal is not None:
                 # A manual stop or a watchdog can preempt check_path entirely.
                 # Never relabel a beyond-goal measurement as a new setpoint.
                 point = ee_position(sample, self.side)
                 mm = self.fields["mm"]
                 along = (point[self.axis] - self.ee_start[self.axis]) * 1000 * (1 if mm > 0 else -1)
-                if along >= abs(mm) or self.leading_at_goal(along):
+                if along < -self.tolerance or along >= abs(mm) or self.leading_at_goal(along):
                     anchor = self.last
-            self.hold_pose = list(anchor)
-        if separation(self.hold_pose, pos) > .035:
+            self.hold_pose = list(anchor) if anchor is not None else self.holding_pose(pos)
+        if self.tracking_error(self.hold_pose, pos) > .035:
             return False
         bridge.arm(self.side, self.hold_pose, 0.08)
         return True
@@ -594,7 +654,8 @@ class Guard:
             phase = "holding" if self.step.stopping else "running"
             motions["step"] = dict(active=True, status=phase, progress=self.step.progress,
                                    **self.step_fields())
-        motions["ee_step"] = dict(motions["ee_step"], reason=self.ik.reason)
+        available = {side: sample.get("arm_reference", {}).get(side) is not None for side in LIMITS}
+        motions["ee_step"] = dict(motions["ee_step"], reason=self.ik.reason, reference_ready=available)
         data = dict(sample["data"], state=state, grip={"active": bool(self.grip)}, **motions,
                     joint_limits={**self.ik.limits, **{k: arm_limits(k, self.ik.limits) for k in LIMITS}}, version="ROS 2 Humble", dry_run=False)
         self.serial = max(self.serial + 1, int(now * 1000))
@@ -651,7 +712,7 @@ class Guard:
         limits = arm_limits(side, self.ik.limits)
         if not all(lo <= q <= hi for q, (lo, hi) in zip(start, limits)):
             raise Rejected("机械臂反馈超出关节限位")
-        ee_start = None
+        ee_start = path = reference = None
         if cmd["op"] == "jog":
             joint, delta = cmd.get("joint"), cmd.get("delta")
             if (type(joint) is not int or not 1 <= joint <= 7
@@ -673,19 +734,27 @@ class Guard:
             matched_tip(sample, side, self.ik, at_rest=True)
             refused = None
             try:
-                target = self.ik.solve(side, start.copy(), axis, mm, torso.copy())
+                reference = holding_reference(sample, side, limits)
+                path = self.ik.plan(side, start.copy(), axis, mm, torso.copy(), reference["pos"], limits)
+                target = path.target
             except IKPlanRejected as exc:
                 refused = str(exc)
             except ValueError as exc:
                 raise Rejected(str(exc)) from exc
             basis = (side, start, torso, ee_start, now, expires)
-            end = self.check_plan_start(self.bridge.snapshot(), *basis)
+            after = self.bridge.snapshot()
+            end = self.check_plan_start(after, *basis)
             if refused is not None:
                 # No command for this target has been issued. Never auto-retry.
                 return refused, basis
+            try:
+                holding_reference(after, side, limits, reference)
+            except IKPlanRejected as exc:
+                return str(exc), basis
             fields = dict(arm=side, axis=axis, mm=mm, displacement_mm=0., lateral_mm=0.)
             now = end
-        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik)
+        self.jog = Jog(side, start, target, limits, torso, now, fields, ee_start, self.ik,
+                       path, reference, cmd["stamp"])
 
     def command(self, cmd, sample, now):
         if not isinstance(cmd, dict):
@@ -843,7 +912,16 @@ class Guard:
         if self.jog:
             job = self.jog
             was_holding = job.hold_pose is not None
-            finished = job.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send)
+            try:
+                finished = job.publish(self.bridge, sample, now, self.clock, self.pulse_deadline, self.send)
+            except IKPlanRejected as exc:
+                if job.commanded or job.path is None:
+                    raise Rejected(str(exc)) from exc
+                self.jog = None
+                self.next_report = 0
+                self.send(dict(type="event", level="warn", code="plan_rejected", op="ee",
+                               stamp=job.request_stamp, message=f"末端请求未执行 · {exc}"))
+                return
             if job.hold_pose is not None and not was_holding:
                 self.next_report = 0
             if finished:

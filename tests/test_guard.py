@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from bridge import guard
 from bridge.step import DistanceStep
-from bridge.kinematics import IKPlanRejected
+from bridge.kinematics import IKPlanRejected, CartesianPath
 
 
 class FakeROS:
@@ -39,6 +39,10 @@ class FakeROS:
                 self.frames[key] += 1
 
     def snapshot(self):
+        if not getattr(self, "fixed_reference", False):
+            self.sample["arm_reference"] = {
+                side: dict(pos=self.fb["arm_"+side]["pos"].copy(), stamp=self.now, skew_ms=2., age=.005)
+                for side in ("left", "right")}
         if not getattr(self, "fixed_alignment", False):
             self.sample["aligned"] = {
                 side: {"pos": self.fb["arm_" + side]["pos"].copy(),
@@ -82,6 +86,15 @@ class GuardTests(unittest.TestCase):
     def setUp(self):
         self.ik = Mock(reason="", limits={})
         self.ik.solve.return_value = [0.03, -0.01, 0.04, 0.01, 0.02, -0.05, 0.01]
+        def straight_path(side, q, axis, mm, torso, ref, limits):
+            end = self.ik.solve(side, q, axis, mm, torso)
+            if not guard.vector(end, 7) or guard.separation(end, q) > math.radians(5):
+                raise ValueError("invalid synthetic IK answer")
+            knots = [q, *[[x+(v-x)*t for x,v in zip(q,end)] for t in (1/3, 2/3)], end]
+            path = CartesianPath(knots, ref, limits)
+            path.reference_delta_mm = [0., 0., 0.]
+            return path
+        self.ik.plan.side_effect = straight_path
         # Synthetic FK for guard tests. Drive agreement independently by
         # overriding this return path in the mismatch regressions.
         self.ik.tip_position.side_effect = lambda side, q, torso: self.b.fb["ee_" + side]["pos"].copy()
@@ -700,6 +713,147 @@ class GuardTests(unittest.TestCase):
                 self.assertIn("末端", self.out[-1]["message"])
                 self.assertEqual(sum(m[0] == "arm" and m[3] == guard.JOG_SPEED for m in self.b.sent), 1)
 
+    def test_all_directions_start_from_current_motor_reference_without_z_jump(self):
+        for axis in "xyz":
+            for mm in (-5, 5):
+                with self.subTest(axis=axis, mm=mm):
+                    self.b = FakeROS()
+                    self.guard = self.create_guard("R1PRO", "2.4.0")
+                    self.guard.tick()
+                    self.arm()
+                    self.b.fixed_reference = True
+                    ref = self.b.sample["arm_reference"]["left"]["pos"]
+                    ref[3] = .0026
+                    self.command("ee",arm="left",axis=axis,mm=mm)
+                    job = self.guard.jog
+                    self.pulse()
+                    first = [m for m in self.b.sent if m[0]=="arm"]
+                    self.assertEqual(len(first), 1)
+                    self.assertEqual(first[0][2], ref)
+                    self.assertEqual(job.start, [0.]*7)
+                    self.assertEqual(job.command_fraction, 0.)
+                    for _ in range(130):
+                        actual = job.last.copy()
+                        actual[3] -= .0026
+                        self.b.fb["arm_left"]["pos"] = actual
+                        self.b.fb["ee_left"]["pos"]["xyz".index(axis)] = mm * job.command_fraction / 1000
+                        self.pulse()
+                        if not self.guard.jog:
+                            break
+                    self.assertTrue(self.guard.enabled)
+                    self.assertEqual(self.guard.completed["ee_step"]["status"], "done")
+                    self.assertAlmostEqual(job.last[3], job.target[3]+.0026)
+
+    def test_missing_or_uncertain_reference_does_not_start_or_retry(self):
+        for values in (None, {"age":.1}, {"stamp":0}, {"skew_ms":11}, {"pos":[0.]*6},
+                       {"pos":[math.nan]*7}, {"pos":[.01]+[0.]*6}):
+            with self.subTest(values=values):
+                self.b = FakeROS()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.b.fixed_reference = True
+                refs = self.b.sample["arm_reference"]
+                refs["left"] = None if values is None else {**refs["left"], **values}
+                self.command("ee",arm="left",axis="z",mm=5)
+                self.assert_plan_refused("ee")
+                self.b.fixed_reference = False
+                self.pulse()
+                self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_changed_reference_between_planning_and_first_output_never_moves(self):
+        self.arm()
+        self.b.fixed_reference = True
+        self.command("ee",arm="right",axis="z",mm=5)
+        self.b.sample["arm_reference"]["right"]["pos"][3] = .002
+        self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.jog)
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+        self.assertTrue(any(e.get("code")=="plan_rejected" for e in self.out))
+
+    def test_motor_reference_availability_is_per_arm_and_does_not_leak_targets(self):
+        self.b.fixed_reference = True
+        self.b.sample["arm_reference"]["left"] = None
+        self.arm()
+        info = self.out[-1]["data"]["ee_step"]
+        self.assertEqual(info["reference_ready"], {"left":False, "right":True})
+        self.assertNotIn("arm_reference",json.dumps(self.out[-1]))
+        self.command("jog", arm="left", joint=1, delta=1)
+        self.pulse()
+        self.assertTrue(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_reference_refusal_on_first_frame_cannot_mask_unexpected_arm_motion(self):
+        self.arm()
+        self.b.fixed_reference = True
+        self.command("ee",arm="right",axis="z",mm=5)
+        self.b.sample["arm_reference"]["right"] = None
+        self.b.fb["arm_left"]["vel"][1] = .12
+        self.pulse()
+        self.assert_released()
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_moving_pose_between_plan_and_first_output_never_becomes_the_origin(self):
+        self.arm()
+        self.command("ee", arm="right", axis="y", mm=-5)
+        self.b.fb["ee_right"]["pos"] = [.00122, -.00016, 0.]
+        self.pulse()
+        self.assert_released()
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
+
+    def test_motor_offset_cannot_conceal_tracking_error_on_other_joint(self):
+        self.arm()
+        self.b.fixed_reference = True
+        self.b.sample["arm_reference"]["left"]["pos"][3] = .0026
+        self.command("ee", arm="left", axis="z", mm=5)
+        self.pulse()
+        self.b.fb["arm_left"]["pos"][3] = .036
+        self.pulse()
+        self.assert_released()
+        self.assertIn("跟踪异常",self.out[-1]["message"])
+
+    def test_measured_hold_error_cannot_hide_behind_offset(self):
+        self.arm()
+        self.b.fixed_reference = True
+        self.b.sample["arm_reference"]["right"]["pos"][3] = .0026
+        self.command("ee", arm="right", axis="z", mm=5)
+        job = self.guard.jog
+        for _ in range(160):
+            self.b.fb["arm_right"]["pos"] = job.path.measured(job.command_fraction)
+            self.pulse()
+            if job.hold_pose is not None:
+                break
+        pos = self.b.fb["arm_right"]["pos"]
+        self.assertAlmostEqual(job.hold_pose[3], pos[3]+.0026)
+        pos[3] += .006
+        for _ in range(12):
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assert_released()
+        self.assertIn("保持后", self.out[-1]["message"])
+
+    def test_reverse_on_lift_never_commands_the_sunken_measurement(self):
+        for preempt in (False,True):
+            with self.subTest(preempt=preempt):
+                self.b = FakeROS()
+                self.lock.reset_mock()
+                self.guard = self.create_guard("R1PRO", "2.4.0")
+                self.guard.tick()
+                self.arm()
+                self.command("ee",arm="right",axis="z",mm=5)
+                self.pulse()
+                last = self.guard.jog.last.copy()
+                self.b.fb["arm_right"]["pos"][3] -= .002
+                self.b.fb["ee_right"]["pos"][2] = -.001
+                if preempt:
+                    self.command("stop")
+                else:
+                    self.pulse()
+                    self.assertIn("反向", self.out[-1]["message"])
+                self.assert_released()
+                self.assertEqual([m[2] for m in self.b.sent if m[0]=="arm" and m[3]==.08], [last]*10)
+
     def test_ee_measures_translation_in_cartesian_space_not_joint_projection(self):
         self.arm()
         # Different joint response rates can leave a large joint projection
@@ -1167,6 +1321,7 @@ class GuardTests(unittest.TestCase):
         self.arm()
         self.ik.solve.return_value = [.018, 0., 0., 0., 0., 0., 0.]
         self.command("ee",arm="right",axis="y",mm=-5)
+        self.pulse()  # The tracking error starts after the first stationary frame.
         for _ in range(140):
             self.b.fb["ee_right"]["pos"]=[.00122,-.00016,0.]
             self.pulse()
