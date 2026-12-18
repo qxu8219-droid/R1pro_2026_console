@@ -184,6 +184,23 @@ class DistanceTests(unittest.TestCase):
         self.assertEqual(step.progress,0.)
         self.assertEqual(step.traveled_mm,0.)
 
+    def test_settling_inside_distance_tolerance_takes_priority_over_stall_and_timeout(self):
+        for direction,axis,sign in (("back",0,-1), ("forward",0,1), ("left",1,1), ("right",1,-1)):
+            for speed in (.03,.06,.1):
+                step = DistanceStep(direction,100,speed,sample(),1.)
+                step.traveled_mm = step.marker = 98.
+                step.last_advance = -.3
+                step.deadline = 1.06
+                for i in range(1,21):
+                    v = [0.,0.,0.]
+                    v[axis] = sign*.006 if i <= 6 else 0.
+                    self.assertEqual(step.update(sample(*v),1.+.02*i),(0.,0.,0.))
+                    if i < 14:
+                        self.assertFalse(step.done)
+                self.assertTrue(step.done)
+                self.assertFalse(step.warning)
+                self.assertAlmostEqual(step.traveled_mm,98.72)
+
     def test_frozen_stamps_are_not_stationary_evidence(self):
         step=DistanceStep('forward',50,.06,sample(stamp=10.),1.)
         with self.assertRaises(ValueError):

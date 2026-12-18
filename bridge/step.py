@@ -6,6 +6,7 @@ class DistanceStep:
     _axes = {"forward": (0, 1), "back": (0, -1), "left": (1, 1), "right": (1, -1)}
     _zero = (0., 0., 0.)
     _settle_s = .16
+    _tolerance_mm = 3.
 
     @staticmethod
     def _read(sample, now):
@@ -50,8 +51,8 @@ class DistanceStep:
     def _brake(self, cause, now):
         # End propulsion immediately. Only an observed stop can finish the
         # step without releasing the session. Never reverse or retry.
-        if not self.warning:
-            self.warning = cause
+        self.warning = self.warning or cause
+        if self.braking_since is None:
             self.braking_since = now
             self.stopping = True
             self.settled_since = None
@@ -71,9 +72,9 @@ class DistanceStep:
                 self.settled_since = None
             elif (self.rest_frames >= 3 and now-self.settled_since >= self._settle_s
                   and self.stamp-self.rest_stamp >= self._settle_s):
-                if not self.warning and abs(self.mm-self.traveled_mm) > 3.:
+                if not self.warning and abs(self.mm-self.traveled_mm) > self._tolerance_mm:
                     self._brake("底盘步进未在目标范围停稳", now)
-                elif not self.warning or now-self.braking_since >= .20:
+                elif self.braking_since is None or now-self.braking_since >= .20:
                     self.done = True
                     self.stopped_yaw = self.yaw
         return self._zero
@@ -119,19 +120,28 @@ class DistanceStep:
         if self.done:
             return self._zero
         elapsed, dt, velocity = self._observe(sample, now)
-        remaining = (self.mm-self.traveled_mm) / 1000.
+        error_mm = self.mm - self.traveled_mm
+        remaining = error_mm / 1000.
         if remaining < -.004:
             self._brake("底盘步进超出目标范围", now)
         if abs(self.cross_mm) > 6. or abs(self.yaw) > .035:
             self._brake(f"底盘步进偏离路径 · 横移 {self.cross_mm:.1f} mm，偏航 {self.yaw:.3f} rad", now)
-        if now >= self.deadline:
-            self._brake("底盘步进超时", now)
         if self.traveled_mm >= self.marker + .5:
             self.marker, self.last_advance = self.traveled_mm, now
-        if not self.stopping and now - self.last_advance > 1.25:
-            self._brake("底盘步进无进展，请检查是否有障碍", now)
-        if remaining <= .001:
+        stalled = now - self.last_advance > 1.25
+        in_range = abs(error_mm) <= self._tolerance_mm
+        # Do not keep requesting micro-motion once the drive has stopped
+        # within the same tolerance used for final distance acceptance.
+        if error_mm <= 1. or (in_range and max(map(abs, velocity)) < .001):
             self.stopping = True
+        # Braking and a distance warning are independent. A slow final
+        # coast inside the acceptance band does not imply an obstruction.
+        if now >= self.deadline:
+            self._brake("" if in_range else "底盘步进超时", now)
+        elif stalled and in_range:
+            self._brake("", now)
+        elif stalled and not self.stopping:
+            self._brake("底盘步进无进展，请检查是否有障碍", now)
         if self.stopping:
             return self._settle(now, dt, velocity)
 

@@ -1144,6 +1144,7 @@ class Guard:
                 return
         if self.step:
             stopping = self.step.stopping
+            warned = bool(self.step.warning)
             try:
                 velocity = self.step.update(sample, now)
             except ValueError as exc:
@@ -1155,9 +1156,10 @@ class Guard:
                 raise Rejected("底盘步进速度或方向异常")
             if self.step.stopping and not stopping:
                 self.next_report = 0
-            if self.step.warning and not self.brake_requested:
+            if self.step.braking_since is not None and not self.brake_requested:
                 self.brake_requested = True
                 self.next_report = 0
+            if self.step.warning and not warned:
                 notice = (f"{self.step.warning} · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
                           "已请求零速和制动，等待停稳")
         self.bridge.drive(*velocity)
@@ -1172,11 +1174,12 @@ class Guard:
         if notice:
             self.send(event("warn", notice))
         if self.step and self.step.done:
+            if self.brake_requested:
+                self.braked_stamp = self.serial
+                self.brake_monitor = self.step
             if self.step.warning:
                 self.completed["step"] = dict(active=False, status="incomplete",
                                               progress=self.step.progress, **self.step_fields())
-                self.braked_stamp = self.serial
-                self.brake_monitor = self.step
                 self.next_report = 0
                 self.send(event("info", f"底盘反馈已停稳 · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
                                         "保留控制权，继续请求制动"))

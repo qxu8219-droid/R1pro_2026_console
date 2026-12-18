@@ -115,7 +115,7 @@ class GuardTests(unittest.TestCase):
         # overriding this return path in the mismatch regressions.
         self.ik.tip_position.side_effect = lambda side, q, torso: self.b.fb["ee_" + side]["pos"].copy()
         self.step = Mock(dir="left", mm=40, progress=0.0, traveled_mm=0.0, done=False,
-                         warning="", stopping=False)
+                         warning="", stopping=False, braking_since=None)
         self.step.update.return_value = (0.0, 0.025, 0.0)
         for name, obj in [("ArmKinematics", self.ik), ("DistanceStep", self.step)]:
             factory = patch.object(guard, name, return_value=obj)
@@ -2344,6 +2344,60 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
         self.assert_paused()
         self.assertIsNone(self.guard.step)
+
+    def test_in_range_deadline_brakes_quietly_and_accepts_only_new_input_after_rest(self):
+        self.use_chassis_clock()
+        self.arm()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            self.command("step", dir="back", mm=100, speed=.06)
+        step = self.guard.step
+        step.traveled_mm = step.marker = 98.
+        step.deadline = self.b.now+.01
+        self.b.fb["chassis"]["vx"] = -.006
+        first = len(self.b.sent)
+        for _ in range(12):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIs(self.guard.step,step)
+        self.assertIn(("brake",True),self.b.sent[first:])
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(16):
+            self.pulse()
+        self.assertEqual(self.guard.completed["step"]["status"],"done")
+        self.assertNotIn(("brake",False),self.b.sent[first:])
+        self.assertFalse(any(m.get("level") in ("warn","error") for m in self.out))
+        self.pulse("forward")
+        self.assertIn(("brake",False),self.b.sent[first:])
+        self.assertTrue(self.guard.enabled)
+
+    def test_back_step_near_target_keeps_session_without_stall_warning(self):
+        self.use_chassis_clock()
+        self.arm()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            for mm in (98., 98.7):
+                self.command("step", dir="back", mm=100, speed=.06)
+                self.assertIsNotNone(self.guard.step)
+                # Trapezoidal integration of a rectangular speed trace
+                # with one zero sample at either end.
+                self.b.fb["chassis"]["vx"] = -mm/(156*21)
+                for _ in range(156):
+                    self.pulse()
+                self.b.fb["chassis"]["vx"] = 0.
+                self.pulse()
+                self.assertTrue(self.guard.step.stopping)
+                start = len(self.b.sent)
+                for _ in range(13):
+                    self.pulse()
+                self.assertTrue(self.guard.enabled)
+                self.assertIsNone(self.guard.step)
+                self.assertTrue(all(not any(m[1:]) for m in self.b.sent[start:] if m[0]=="drive"))
+                result = self.guard.completed["step"]
+                self.assertEqual(result["status"], "done")
+                self.assertAlmostEqual(result["traveled_mm"], mm)
+        self.lock.return_value.close.assert_not_called()
+        self.assertFalse(any(m.get("level") in ("warn","error") for m in self.out))
+        self.pulse("left")
+        self.assertIn(("drive", 0, .03, 0), self.b.sent)
 
     def coasting_step(self):
         self.arm()
