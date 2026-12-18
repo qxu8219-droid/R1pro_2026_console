@@ -15,6 +15,8 @@ class ContinuityTests(unittest.TestCase):
         for q, axis, mm, period in [
             (START[:3]+[-.20]+START[4:], "x", -5, .020),
             ([.395,1.425,.03,.153,-.379,.497,-.164], "z", -20, .022),
+            (START, "x", 200, .020),
+            (START, "y", -200, .020),
         ]:
             with self.subTest(axis=axis, mm=mm, period=period):
                 b, events = FakeROS(), []
@@ -30,7 +32,8 @@ class ContinuityTests(unittest.TestCase):
                 job = g.jog
                 self.assertIsNotNone(job, events[-1].get("message"))
                 self.assertGreater(guard.separation(q,job.target),math.radians(5))
-                for _ in range(750):
+                self.assertGreaterEqual(job.duration, 2.1875 * abs(mm) / 7.5)
+                for _ in range(math.ceil(job.duration / guard.PERIOD) + 40):
                     b.advance(period)
                     b.fb["arm_left"]["pos"] = job.last.copy()
                     b.fb["ee_left"]["pos"] = ik.tip_position("left",job.last,b.sample["torso"])

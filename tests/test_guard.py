@@ -2289,7 +2289,7 @@ class GuardTests(unittest.TestCase):
         self.ik.solve.assert_not_called()
 
     def test_ee_argument_boundaries(self):
-        for axis, mm in [("x", 0), ("z", -21), ("x", True), ("y", 1.2), ("pitch", 1)]:
+        for axis, mm in [("x", 0), ("z", -201), ("x", 201), ("x", True), ("y", 1.2), ("pitch", 1)]:
             self.command("arm")
             self.command("ee", arm="left", axis=axis, mm=mm)
             self.assertFalse(self.guard.enabled)

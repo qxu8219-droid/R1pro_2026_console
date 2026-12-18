@@ -408,10 +408,12 @@ test('Model parser checks names, lengths, truncation and trailing bytes',()=>{
 test('Bounded distance and Cartesian commands only allow explicit axes, steps and speeds',()=>{
   const step={op:'step',dir:'forward',speed:.03,mm:10,stamp:200}
   const ee={op:'ee',axis:'y',mm:-5,arm:'right',stamp:201}
-  for(const c of [step, {...step,mm:300,dir:'right'},ee,{...ee,mm:20,axis:'z',arm:'left'}])
+  for(const c of [step, {...step,mm:300,dir:'right'},ee,{...ee,mm:200,axis:'z',arm:'left'}])
     assert.equal(validateCommand(c),true)
+  for(const mm of [-200,-21,-1,1,20,21,199,200])assert.equal(validateCommand({...ee,mm}),true)
+  for(const mm of [-201,0,1.2,201,'3'])assert.equal(validateCommand({...ee,mm}),false)
   for(const c of [{...step,mm:0},{...step,mm:301},{...step,mm:10.5},{...step,dir:'turn_left'},
-    {...step,speed:.4},{...step,dir:'stop'},{...ee,mm:0},{...ee,mm:-21},{...ee,mm:'3'},
+    {...step,speed:.4},{...step,dir:'stop'},
     {...ee,axis:'roll'},{...ee,arm:'both'},{...ee,stamp:null}])assert.equal(validateCommand(c),false)
 })
 test('Model download and guard both inline the same ECU-aware SDK selector',()=>{

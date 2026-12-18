@@ -55,6 +55,10 @@ declare global {
 export const directionNames = {forward:'前进',back:'后退',left:'左移',right:'右移',turn_left:'左转',turn_right:'右转',stop:'停止'}
 export const speedLevels = [0.03,0.06,0.1]
 export const angular = [0.1,0.2,0.3]
+export const maxEeStepMm = 200
+export function validEeStep(mm:number) {
+  return Number.isInteger(mm)&&mm!==0&&Math.abs(mm)<=maxEeStepMm
+}
 export const cameraNames = {head_left:'头部左目',head_right:'头部右目',wrist_left:'左腕',wrist_right:'右腕'}
 export const feedbackNames:Record<string,string> = {
   chassis:'底盘速度',arm_left:'左臂关节',arm_right:'右臂关节',gripper_left:'左夹爪',gripper_right:'右夹爪',
@@ -171,6 +175,7 @@ export function simulate(s:Status,c:Command,now=performance.now()):Status {
       g.pos=Math.max(0,Math.min(100,g.pos+c.delta))
     }else{
       if(c.op==='jog'&&!withinLimits(s,c.arm,c.joint,c.delta))return s
+      if(c.op==='ee'&&!validEeStep(c.mm))return s
       const d=c.op==='jog'?toRadians(Math.abs(c.delta)):0
       const duration=c.op==='step'?Math.max(750,2.1875*c.mm/c.speed):
         c.op==='ee'?Math.max(700,2.1875*1000*Math.abs(c.mm)/7.5):

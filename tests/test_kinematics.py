@@ -120,7 +120,7 @@ class SolveTests(unittest.TestCase):
         for side in ("left", "right"):
             p, r = forward(side, START)
             for index, axis in enumerate("xyz"):
-                for mm in (-20, -1, 1, 9, 20):
+                for mm in (-21, -20, -1, 1, 9, 20, 21):
                     with self.subTest(side=side, axis=axis, mm=mm):
                         q = self.solver.solve(side, START.copy(), axis, mm)
                         self.assertIsInstance(q, list)
@@ -129,6 +129,16 @@ class SolveTests(unittest.TestCase):
                         end_p, end_r = forward(side, q)
                         np.testing.assert_allclose(end_p - p, np.eye(3)[index] * mm / 1000, atol=2e-5)
                         np.testing.assert_allclose(end_r, r, atol=5e-5)
+
+    def test_reachable_200_mm_endpoints_use_the_full_signed_displacement(self):
+        torso = [0.] * 4
+        origin = self.solver.tip_position("left", START, torso)
+        for axis, mm, delta in [("x", 200, [.2, 0., 0.]), ("y", -200, [0., -.2, 0.])]:
+            with self.subTest(axis=axis, mm=mm):
+                q = self.solver.solve("left", START, axis, mm, torso)
+                tip = self.solver.tip_position("left", q, torso)
+                np.testing.assert_allclose(np.subtract(tip, origin), delta, atol=2e-5)
+                np.testing.assert_allclose(forward("left", q)[1], forward("left", START)[1], atol=5e-5)
 
     def test_cartesian_path_keeps_attitude_and_preserves_each_holding_reference(self):
         torso = [.12, .27, -.38, .51]
@@ -240,7 +250,7 @@ class SolveTests(unittest.TestCase):
             ("both", START, "x", 1), ("left", START, "xy", 1),
             ("right", START[:-1], "x", 1), ("left", [float("nan")] * 7, "x", 3),
             ("left", [True] * 7, "y", 3), ("right", [99] * 7, "y", 4),
-            *(("left", START, "z", step) for step in (True, 0, -21, 21, 1.2, "2")),
+            *(("left", START, "z", step) for step in (True, 0, -201, 201, 1.2, "2")),
         ):
             with self.assertRaises(ValueError) as caught:
                 self.solver.solve(side, q, axis, mm)

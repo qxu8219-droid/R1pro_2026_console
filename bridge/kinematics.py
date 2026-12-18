@@ -17,6 +17,10 @@ class IKPlanRejected(ValueError):
     """A valid incremental target could not be planned. Feedback errors stay fatal."""
 
 
+def valid_ee_step(mm):
+    return type(mm) is int and 1 <= abs(mm) <= 200
+
+
 def _ik_check_time(started):
     now = time.monotonic()
     if now >= started + IK_TIMEOUT_S:
@@ -270,12 +274,12 @@ class ArmKinematics:
         return position
 
     def solve(self, side, current, axis, mm, torso=None):
-        return self._waypoints(side, current, axis, mm, torso, 1, time.monotonic())[-1]
+        return self._waypoints(side, current, axis, mm, torso, time.monotonic())[-1]
 
     def plan(self, side, current, axis, mm, torso, reference, limits):
         """All IK and path validation share the original planning deadline."""
         started = time.monotonic()
-        knots = self._waypoints(side, current, axis, mm, torso, 3, started)
+        knots = self._waypoints(side, current, axis, mm, torso, started)
         path = CartesianPath(knots, reference, limits)
         chain = self._chains[side]
         rotation = self._chains["torso"].rotation(torso)
@@ -301,12 +305,12 @@ class ArmKinematics:
         _ik_check_time(started)
         return path
 
-    def _waypoints(self, side, current, axis, mm, torso, count, started):
+    def _waypoints(self, side, current, axis, mm, torso, started):
         if self.reason:
             raise ValueError(self.reason)
         if (type(side) is not str or side not in ("left", "right")
                 or type(axis) is not str or axis not in ("x", "y", "z")
-                or type(mm) is not int or not 1 <= abs(mm) <= 20):
+                or not valid_ee_step(mm)):
             raise ValueError("末端步进参数无效")
         np = self._np
         start = self._feedback(side, current)
@@ -319,6 +323,8 @@ class ArmKinematics:
         q = start.copy()
         error = np.empty(6)
         points = [start.tolist()]
+        # Seed long moves from the same intermediate solutions in solve and plan.
+        count = 3
         for segment in range(1, count+1):
             for iteration in range(8):
                 _ik_check_time(started)

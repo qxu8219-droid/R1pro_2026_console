@@ -13,7 +13,7 @@ import sys
 import time
 
 if __package__:
-    from .kinematics import ArmKinematics, IKPlanRejected
+    from .kinematics import ArmKinematics, IKPlanRejected, valid_ee_step
     from .step import DistanceStep, PauseBrake
 
 
@@ -929,7 +929,7 @@ class Guard:
             self.send(event("info", "开始关节步进"))
         else:
             axis, mm = cmd.get("axis"), cmd.get("mm")
-            if axis not in ("x", "y", "z") or type(mm) is not int or not 1 <= abs(mm) <= 20:
+            if axis not in ("x", "y", "z") or not valid_ee_step(mm):
                 raise Rejected("末端步进参数无效")
             if self.ik.reason:
                 return self.ik.reason, (side, start, torso, None, now, expires)

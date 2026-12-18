@@ -67,6 +67,22 @@ test('Simulated end-effector move only offsets the selected coordinate, in milli
   assert.deepEqual(r.data.feedback.ee_left,s.data.feedback.ee_left)
 })
 
+test('Simulation accepts signed 200 mm steps and rejects invalid magnitudes',()=>{
+  const s=start()
+  const ee={op:'ee',axis:'x',arm:'left'}
+  for(const mm of [-201,-1.5,0,201]){
+    assert.equal(motionBusy(simulate(s,{...ee,mm},0)),false)
+  }
+  for(const mm of [-200,200]){
+    const running=simulate(s,{...ee,mm},0)
+    assert.ok(running.exercise.duration>=58333)
+    const done=simulate(running,pulse,running.exercise.duration)
+    assert.equal(done.data.ee_step.status,'done')
+    assert.equal(done.data.ee_step.displacement_mm,mm)
+    assert.equal(done.data.feedback.ee_left.pos[0],.35+mm/1000)
+  }
+})
+
 test('Precision buttons reject stale motion feedback before sending',()=>{
   const {precisionReady}=require('../src/protocol.ts')
   const s=start()

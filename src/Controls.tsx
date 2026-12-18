@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {ArrowDown,ArrowLeft,ArrowRight,ArrowUp,RotateCcw,RotateCw,LockKeyhole,UnlockKeyhole,Square,SlidersHorizontal,Minus,Plus,Keyboard,ChevronsLeftRight,ChevronsRightLeft} from 'lucide-react'
-import {angular,chassisStationary,degrees,directionNames,fmt,fresh,speedLevels,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis,type PausePhase} from './protocol'
+import {angular,chassisStationary,degrees,directionNames,fmt,fresh,maxEeStepMm,speedLevels,validEeStep,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis,type PausePhase} from './protocol'
 
 const pad=[
   ['q','turn_left', RotateCcw],['w','forward',ArrowUp],['e','turn_right',RotateCw],
@@ -61,7 +61,7 @@ function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
   const reason=s?.data.ee_step.reason || (s&&!supported?'等待底盘坐标系下的末端反馈':
     waitingReference?'等待关节保持目标与反馈稳定。':'')
   const mm=Number(input)
-  const valid=Number.isInteger(mm)&&mm>=1&&mm<=20
+  const valid=mm>0&&validEeStep(mm)
   function move(axis:Axis,sign:number){
     if(canMove&&supported&&valid&&!reason)onStep({op:'ee',axis,arm:side,mm:sign*mm})
   }
@@ -69,14 +69,14 @@ function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
     <div className="small-heading">末端坐标<span className="muted">底盘坐标系 · mm</span></div>
     <div className="xyz">{axes.map(([axis],i)=><div key={axis}>
       <span>{axis.toUpperCase()}</span>{supported?fmt(measured.pos[i]*1000):'—'}</div>)}</div>
-    <Millimetres label="位移步长" min={1} max={20} value={input} change={setInput} disabled={disabled}/>
+    <Millimetres label="位移步长" min={1} max={maxEeStepMm} value={input} change={setInput} disabled={disabled}/>
     <div className="axis-buttons" key={disabled?'locked':'ready'}>{axes.map(([axis,positive,negative])=>
       <div key={axis}>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,-1)}><Minus/>{negative}</button>
         <strong>{axis.toUpperCase()}</strong>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,1)}><Plus/>{positive}</button>
       </div>)}</div>
-    <p className={reason?'caution':'muted'}>{reason||(!valid?'请输入 1–20 之间的整数。':s?.data.dry_run?'模拟模式仅演示坐标变化。':'按当前朝向规划，请留意整条手臂。侧偏和进度偏差仅提醒，未到位不自动补走。')}</p>
+    <p className={reason?'caution':'muted'}>{reason||(!valid?`请输入 1–${maxEeStepMm} 之间的整数。`:s?.data.dry_run?'模拟模式仅演示坐标变化。':'按当前朝向规划，请留意整条手臂。侧偏和进度偏差仅提醒，未到位不自动补走。')}</p>
   </div>
 }
 
