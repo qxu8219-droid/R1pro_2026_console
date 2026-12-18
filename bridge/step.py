@@ -150,3 +150,93 @@ class DistanceStep:
         out = [0., 0., 0.]
         out[self.axis] = self.sign * self.command
         return tuple(out)
+
+
+class PauseBrake:
+    """Observe a zero-speed/brake request. This monitor never issues commands."""
+
+    def __init__(self, sample, now):
+        self.stamp, self.v, self.received = self._feedback(sample, now)
+        self.start_stamp, self.start_receipt = self.stamp, self.received
+        self.started = self.last_tick = self.last_frame = now
+        self.rest_since = None
+        self.parked = self.failed = False
+
+    @staticmethod
+    def _feedback(sample, now):
+        try:
+            captured = sample.get("captured_at", now)
+            if (not all(type(t) in (int, float) and math.isfinite(t) for t in (now, captured))
+                    or captured > now or "stamp_s" not in sample["data"]["feedback"]["chassis"]):
+                raise ValueError("制动反馈时间无效")
+            stamp, v, received = DistanceStep._read(sample, captured)
+        except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+            raise ValueError("制动反馈缺失或无效") from exc
+        if now - received >= .1:
+            raise ValueError("底盘速度反馈过期")
+        # A manual turn can still be coasting at the 0.30 rad/s limit. Bound
+        # the measured speed including the existing .035 m/s and .1 rad/s margins.
+        if math.hypot(v[0], v[1]) > .135 or abs(v[2]) > .40:
+            raise ValueError("制动时底盘速度异常")
+        return stamp, v, received
+
+    def check_parked(self, sample, now):
+        """True only for a distinct, fresh observation after verified standstill."""
+        if self.failed:
+            raise ValueError("本次制动复核已失效")
+        try:
+            return self._observe(sample, now)
+        except ValueError:
+            self.parked = False
+            self.failed = True
+            raise
+
+    def _observe(self, sample, now):
+        stamp, v, received = self._feedback(sample, now)
+        dt = stamp - self.stamp
+        drift = (stamp - self.start_stamp) - (received - self.start_receipt)
+        if (not 0 <= now - self.last_tick <= .1 or not 0 <= dt <= .1
+                or now - self.last_frame > .1 or abs(drift) > .03
+                or (dt > 0 and received <= self.received)
+                or (dt == 0 and (v != self.v or received < self.received - 1e-9))):
+            raise ValueError("底盘制动反馈时钟异常")
+        self.last_tick = now
+        if not self.parked and now >= self.started + .6:
+            raise ValueError("制动后无法确认底盘停稳")
+        moving = max(map(abs, v)) >= .005
+        if moving:
+            if self.parked:
+                raise ValueError("已请求制动的底盘再次移动")
+            if now >= self.started + DistanceStep._settle_s:
+                raise ValueError("制动后底盘仍未停稳")
+            self.rest_since = None
+        if dt == 0:
+            return False
+        prev = self.v
+        self.last_frame, self.stamp, self.v, self.received = now, stamp, v, received
+        if moving or received <= self.started:
+            return False
+
+        if self.rest_since is None:
+            self.rest_since, self.rest_stamp, self.rest_receipt = now, stamp, received
+            self.rest_frames = 1
+            self.x = self.y = self.yaw = 0.
+            return False
+        self.rest_frames += 1
+        # Continue integrating observed drift from the same fixed origin even
+        # after confirmation. A slow slide must not permit a later brake release.
+        vx, vy, wz = [(a + b) * .5 for a, b in zip(prev, v)]
+        mid = self.yaw + .5 * dt * wz
+        self.x += (math.cos(mid)*vx - math.sin(mid)*vy) * dt
+        self.y += (math.sin(mid)*vx + math.cos(mid)*vy) * dt
+        self.yaw += wz * dt
+        if math.hypot(self.x, self.y) > .0005 or abs(self.yaw) > .005:
+            if self.parked:
+                raise ValueError("制动后底盘发生漂移")
+            self.rest_since = None
+            return False
+        if (self.rest_frames >= 3 and now >= self.started + .20
+                and min(now - self.rest_since, stamp - self.rest_stamp,
+                        received - self.rest_receipt) >= DistanceStep._settle_s):
+            self.parked = True
+        return self.parked

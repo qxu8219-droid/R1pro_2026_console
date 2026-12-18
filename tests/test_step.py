@@ -1,6 +1,6 @@
 """Exercise distance control against simulated measured speeds, never a robot."""
 import unittest
-from bridge.step import DistanceStep
+from bridge.step import DistanceStep, PauseBrake
 
 
 def sample(vx=0., vy=0., wz=0., age=0., stamp=None):
@@ -8,6 +8,128 @@ def sample(vx=0., vy=0., wz=0., age=0., stamp=None):
     if stamp is not None:
         chassis["stamp_s"] = stamp
     return dict(data=dict(ros=dict(feedback_age_s={"chassis": age}), feedback=dict(chassis=chassis)))
+
+
+class PauseBrakeTests(unittest.TestCase):
+    """The monitor only observes telemetry. All device and receipt times are simulated."""
+
+    @staticmethod
+    def frame(t, vx=0., vy=0., wz=0., age=0.):
+        return sample(vx, vy, wz, age=age, stamp=600. + t)
+
+    def parked(self):
+        monitor = PauseBrake(self.frame(0.), 1.)
+        for i in range(1, 13):
+            t = i * .02
+            fresh_stop = monitor.check_parked(self.frame(t), 1. + t)
+            if t < .18:
+                self.assertFalse(fresh_stop)
+        self.assertTrue(fresh_stop)
+        self.assertTrue(monitor.parked)
+        return monitor
+
+    def test_coasting_translation_and_rotation_need_new_still_samples(self):
+        for velocity in ((.10, 0., 0.), (-.1, 0., 0.), (0., .06, 0.), (0., -.10, 0.),
+                         (0., 0., .30), (0., 0., -.30), (0., 0., 0.)):
+            with self.subTest(velocity=velocity):
+                initial = self.frame(0., *velocity)
+                monitor = PauseBrake(initial, 1.)
+                self.assertFalse(monitor.check_parked(initial, 1.))
+                for i in range(1, 20):
+                    t = i * .02
+                    measured = [v * max(0., 1 - i/5) for v in velocity]
+                    confirmed = monitor.check_parked(self.frame(t, *measured), 1.+t)
+                    if any(velocity) and i < 13:
+                        self.assertFalse(confirmed)
+                self.assertTrue(confirmed)
+                self.assertTrue(monitor.parked)
+
+    def test_no_missing_or_invalid_sensor_clock_or_velocity(self):
+        for bad in (sample(), sample(stamp=0.), sample(stamp=-1.), sample(stamp=float("inf")),
+                    sample(vx=float("nan"), stamp=1.), sample(wz=True, stamp=1.),
+                    sample(age=.1, stamp=1.), sample(age=-.01, stamp=1.),
+                    sample(vx=.5, stamp=1.), sample(wz=1., stamp=1.)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                PauseBrake(bad, 1.)
+
+    def test_snapshot_delay_counts_against_freshness(self):
+        monitor = self.parked()
+        stale = self.frame(.26, age=.085)
+        stale["captured_at"] = 1.24
+        with self.assertRaises(ValueError):
+            monitor.check_parked(stale, 1.26)
+
+    def test_duplicate_frame_cannot_release_or_count_as_new_rest(self):
+        monitor = self.parked()
+        self.assertFalse(monitor.check_parked(self.frame(.24, age=.02), 1.26))
+        self.assertTrue(monitor.check_parked(self.frame(.28), 1.28))
+        with self.assertRaises(ValueError):
+            monitor.check_parked(self.frame(.28, vx=.001, age=.02), 1.30)
+
+    def test_new_device_stamp_cannot_reuse_an_older_receipt(self):
+        monitor = self.parked()
+        with self.assertRaises(ValueError):
+            monitor.check_parked(self.frame(.26, age=.02), 1.26)
+        self.assertFalse(monitor.parked)
+        with self.assertRaises(ValueError):
+            monitor.check_parked(self.frame(.28), 1.28)
+
+    def test_source_and_receive_windows_both_have_to_cover_standstill(self):
+        for delayed in ("source", "receipt"):
+            monitor = PauseBrake(self.frame(0.), 1.)
+            # At 200 ms one frame history still covers just 157.5 ms.
+            for i in range(1, 11):
+                now = i * .02
+                delay = .025 * i / 10
+                msg = (self.frame(now-delay) if delayed == "source"
+                       else self.frame(now, age=delay))
+                self.assertFalse(monitor.check_parked(msg, 1.+now))
+
+    def test_frozen_rollback_scheduling_gap_and_clock_skew_fail_closed(self):
+        for readings in (
+            [(.24, .26), (.24, .28), (.24, .30)],
+            [(.23, .26)], [(.36, .36)], [(.33, .26)],
+            [(.24 + i*.016, .24 + i*.02) for i in range(1, 14)],
+        ):
+            monitor = self.parked()
+            with self.subTest(readings=readings), self.assertRaises(ValueError):
+                for stamp, now in readings:
+                    monitor.check_parked(self.frame(stamp), 1.+now)
+            self.assertFalse(monitor.parked)
+
+    def test_initial_motion_must_subside_or_trip_protective_stop(self):
+        for axis in range(3):
+            v = [0., 0., 0.]
+            v[axis] = -.01
+            monitor = PauseBrake(self.frame(0., *v), 1.)
+            for i in range(1,8):
+                self.assertFalse(monitor.check_parked(self.frame(i*.02, *v), 1.+i*.02))
+            with self.assertRaisesRegex(ValueError, "停稳"):
+                monitor.check_parked(self.frame(.16, *v), 1.16)
+
+    def test_unconfirmed_creep_hits_absolute_deadline(self):
+        monitor = PauseBrake(self.frame(0., vx=.0045), 1.)
+        for i in range(1, 30):
+            t = i*.02
+            self.assertFalse(monitor.check_parked(self.frame(t, vx=.0045), 1.+t))
+        with self.assertRaisesRegex(ValueError, "停稳"):
+            monitor.check_parked(self.frame(.6, vx=.0045), 1.6)
+
+    def test_parked_monitor_remains_live_and_rejects_resumed_motion(self):
+        for velocity in ((.005, 0., 0.), (0., -.006, 0.), (0., 0., .007)):
+            monitor = self.parked()
+            for i in range(13, 61):
+                self.assertTrue(monitor.check_parked(self.frame(i*.02), 1.+i*.02))
+            with self.assertRaises(ValueError):
+                monitor.check_parked(self.frame(1.22, *velocity), 2.22)
+            self.assertFalse(monitor.parked)
+
+    def test_parked_creep_on_either_axis_and_slow_rotation_are_detected(self):
+        for velocity in ((.0024, 0., 0.), (0., -.0024, 0.), (0., 0., .004)):
+            monitor = self.parked()
+            with self.subTest(velocity=velocity), self.assertRaisesRegex(ValueError, "移动|漂移"):
+                for i in range(13, 101):
+                    monitor.check_parked(self.frame(i*.02, *velocity), 1.+i*.02)
 
 
 class DistanceTests(unittest.TestCase):
