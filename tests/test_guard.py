@@ -230,6 +230,21 @@ class GuardTests(unittest.TestCase):
         ik.plan.assert_called_once()
         self.assertEqual(ik.plan.call_args.args[1:4], ([0.0] * 7, "x", 20))
 
+    def test_late_end_effector_plan_cannot_replace_a_newer_joint_command(self):
+        b, _, g, _ = make()
+        flight = Future()
+        flight.set_running_or_notify_cancel()
+        g.executor = Mock()
+        g.executor.submit.return_value = flight
+        g.tick([dict(op="arm"), dict(op="ee", arm="left", axis="x", mm=5, speed_mm_s=15)])
+        b.advance(.02)
+        g.tick([dict(op="jog", arm="right", joint=2, delta=-1)])
+        flight.set_result(FakePath([0.] * 7, [.01] * 7))
+        b.advance(.04)
+        g.tick()
+        self.assertEqual([m[1] for m in b.sent if m[0] == "arm"], ["right", "right"])
+        self.assertIsNone(g.pending_ee)
+
     def test_unsolvable_end_effector_request_is_reported_without_revoking_control(self):
         ik = Mock(reason="", limits={"left": [(-1., 1.)] * 7})
         ik.plan.side_effect = IKPlanRejected("末端目标不可达或求解未收敛")

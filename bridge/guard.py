@@ -92,11 +92,15 @@ class Guard:
         self.serial = self.next_report = self.next_output = self.next_brake = 0
         self.velocity = ZERO
 
-    def stop(self):
-        """Operator stop: request zero speed and the brake, then release control."""
+    def discard_plan(self):
+        # A running worker may still finish. Ignore its result once superseded.
         if self.flight is not None:
             self.flight.cancel()
         self.flight = self.pending_ee = None
+
+    def stop(self):
+        """Operator stop: request zero speed and the brake, then release control."""
+        self.discard_plan()
         if self.lock is None:
             return
         try:
@@ -169,6 +173,7 @@ class Guard:
                 raise Rejected(f"J{joint} 目标超出限位")
             fields = dict(arm=side, joint=joint, delta_deg=delta)
             self.jog = Jog(side, start, target, limits, fields, now)
+            self.discard_plan()
             self.send(event("info", "开始关节步进"))
             return
         axis, mm, speed = cmd.get("axis"), cmd.get("mm"), cmd.get("speed_mm_s")
