@@ -49,18 +49,83 @@ class DistanceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.update(sample(age=.18),1.02)
 
-    def test_time_does_not_equal_distance_or_allow_runaway(self):
+    def test_stall_brakes_without_completing_or_retrying_the_distance(self):
         step=DistanceStep('forward',50,.06,sample(),1.)
-        with self.assertRaisesRegex(ValueError,'进展'):
-            for i in range(1,100):
-                step.update(sample(),1+i*.02)
-        self.assertFalse(step.done)
+        for i in range(1,100):
+            command = step.update(sample(),1+i*.02)
+            if i >= 63:
+                self.assertEqual(command, (0., 0., 0.))
+        self.assertTrue(step.done)
+        self.assertIn('无进展',step.warning)
+        self.assertEqual(step.progress,0.)
         self.assertEqual(step.traveled_mm,0.)
+
+    def test_frozen_stamps_are_not_stationary_evidence(self):
         step=DistanceStep('forward',50,.06,sample(stamp=10.),1.)
         with self.assertRaises(ValueError):
             for i in range(1,10):
                 step.update(sample(vx=.03,stamp=10.),1+i*.02)
         self.assertEqual(step.traveled_mm,0.)
+
+    def test_distance_error_while_coasting_or_already_stopped_is_incomplete(self):
+        for direction, axis, sign in [('forward',0,1), ('back',0,-1), ('left',1,1), ('right',1,-1)]:
+            for extra in (3.5, 4.5):
+                with self.subTest(direction=direction, extra=extra):
+                    step = DistanceStep(direction, 50, .06, sample(), 1.)
+                    # Integral of the measured speed, including deceleration.
+                    n = int((50+extra) / .02 / 60) + 1
+                    v = [0., 0., 0.]
+                    v[axis] = sign*(50+extra)/(n*20)
+                    for i in range(1, n+21):
+                        cmd = step.update(sample(*v) if i <= n else sample(), 1.+i*.02)
+                        if step.stopping:
+                            self.assertEqual(cmd,(0.,0.,0.))
+                        if step.done:
+                            break
+                    self.assertTrue(step.done)
+                    self.assertIn("范围",step.warning)
+                    self.assertLess(step.progress,1.)
+                    self.assertAlmostEqual(step.traveled_mm,50+extra)
+
+    def test_timed_out_slow_progress_ends_once_stationary(self):
+        step = DistanceStep("forward", 50, .06, sample(), 1.)
+        for i in range(1,230):
+            now = 1.+i*.02
+            command = step.update(sample(vx=.004 if now < step.deadline else 0.), now)
+            if now >= step.deadline:
+                self.assertEqual(command, (0.,0.,0.))
+        self.assertTrue(step.done)
+        self.assertIn("超时",step.warning)
+        self.assertLess(step.progress, .5)
+
+    def test_medium_speed_decelerates_before_lagging_drive_can_coast_past_goal(self):
+        for mm in (10, 50, 100, 300):
+            for lag in (7, 9, 12):
+                with self.subTest(mm=mm, lag=lag):
+                    step = DistanceStep("forward", mm, .06, sample(), 1.)
+                    pending = [0.] * lag
+                    v = 0.
+                    for i in range(1, 601):
+                        command = step.update(sample(vx=v), 1.+i*.02)
+                        pending.append(command[0])
+                        v += (pending.pop(0)-v) / 3
+                        if step.done:
+                            break
+                    self.assertTrue(step.done)
+                    self.assertFalse(step.warning)
+                    self.assertAlmostEqual(step.traveled_mm, mm, delta=3.)
+
+    def test_cumulative_cross_track_deviation_commands_only_zero_until_rest(self):
+        step = DistanceStep("forward", 100, .06, sample(), 1.)
+        for i in range(1, 19):
+            step.update(sample(vx=.03, vy=.02), 1.+i*.02)
+            if step.warning:
+                break
+        self.assertIn("偏离路径", step.warning)
+        for j in range(1, 18):
+            self.assertEqual(step.update(sample(), 1.+(i+j)*.02), (0.,0.,0.))
+        self.assertTrue(step.done)
+        self.assertLess(step.progress, 1.)
 
     def test_device_clock_rate_must_track_elapsed_receipt_time(self):
         for rate in (.8, 1.2):

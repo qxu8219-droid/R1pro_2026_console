@@ -5,6 +5,7 @@ import math
 class DistanceStep:
     _axes = {"forward": (0, 1), "back": (0, -1), "left": (1, 1), "right": (1, -1)}
     _zero = (0., 0., 0.)
+    _settle_s = .16
 
     @staticmethod
     def _read(sample, now):
@@ -38,10 +39,44 @@ class DistanceStep:
         self.traveled_mm = self.cross_mm = self.yaw = self.command = self.marker = 0.
         self.stopping = self.done = False
         self.settled_since = None
+        self.warning = ""
+        self.braking_since = None
 
     @property
     def progress(self):
-        return 1. if self.done else min(.99, max(0., self.traveled_mm / self.mm))
+        return 1. if self.done and not self.warning else min(.99, max(0., self.traveled_mm / self.mm))
+
+    def _brake(self, cause, now):
+        # End propulsion immediately. Only an observed stop can finish the
+        # step without releasing the session. Never reverse or retry.
+        if not self.warning:
+            self.warning = cause
+            self.braking_since = now
+            self.stopping = True
+            self.settled_since = None
+
+    def _settle(self, now, dt, velocity):
+        if max(map(abs, velocity)) >= .005:
+            self.settled_since = None
+            if self.warning and now - self.braking_since >= self._settle_s:
+                raise ValueError(f"{self.warning}，制动后底盘仍未停稳")
+        elif dt > 0:
+            if self.settled_since is None:
+                self.settled_since, self.rest_stamp = now, self.stamp
+                self.rest_position = (self.traveled_mm, self.cross_mm)
+                self.rest_frames = 0
+            self.rest_frames += 1
+            if math.dist(self.rest_position, (self.traveled_mm, self.cross_mm)) > .5:
+                self.settled_since = None
+            elif (self.rest_frames >= 3 and now-self.settled_since >= self._settle_s
+                  and self.stamp-self.rest_stamp >= self._settle_s):
+                if not self.warning and abs(self.mm-self.traveled_mm) > 3.:
+                    self._brake("底盘步进未在目标范围停稳", now)
+                elif not self.warning or now-self.braking_since >= .20:
+                    self.done = True
+        if self.warning and not self.done and now - self.braking_since >= .6:
+            raise ValueError(f"{self.warning}，无法确认底盘停稳")
+        return self._zero
 
     def update(self, sample, now):
         if self.done:
@@ -54,8 +89,8 @@ class DistanceStep:
         # overtravel. Compare elapsed times, not the clocks' different epochs.
         drift = (stamp - self.start_stamp) - (received - self.start_receipt)
         if (not 0 <= elapsed <= .1 or not 0 <= dt <= .1 or now - self.last_frame > .1
-                or abs(drift) > .03 or now >= self.deadline):
-            raise ValueError("底盘步进超时或反馈时钟异常")
+                or abs(drift) > .03):
+            raise ValueError("底盘步进反馈时钟异常")
         if dt > 0:
             # Trapezoidal integration in the start frame, using actual sample times.
             self.last_frame = now
@@ -67,34 +102,32 @@ class DistanceStep:
             self.traveled_mm += self.sign * (dx, dy)[self.axis] * dt * 1000
             self.cross_mm += (dy, dx)[self.axis] * dt * 1000
             self.stamp, self.v = stamp, velocity
-        if (abs(self.cross_mm) > 6. or abs(self.yaw) > .035 or abs(velocity[2]) > .1
+        if (abs(velocity[2]) > .1
                 or abs(velocity[1-self.axis]) > .035 or self.traveled_mm < -2.
                 or velocity[self.axis]*self.sign < -.02 or abs(velocity[self.axis]) > self.speed+.035):
             raise ValueError("底盘速度或运动方向异常")
         remaining = (self.mm-self.traveled_mm) / 1000.
         if remaining < -.004:
-            raise ValueError("底盘步进超出目标范围")
+            self._brake("底盘步进超出目标范围", now)
+        if abs(self.cross_mm) > 6. or abs(self.yaw) > .035:
+            self._brake(f"底盘步进偏离路径 · 横移 {self.cross_mm:.1f} mm，偏航 {self.yaw:.3f} rad", now)
+        if now >= self.deadline:
+            self._brake("底盘步进超时", now)
         if self.traveled_mm >= self.marker + .5:
             self.marker, self.last_advance = self.traveled_mm, now
         if not self.stopping and now - self.last_advance > 1.25:
-            raise ValueError("底盘步进无进展")
+            self._brake("底盘步进无进展，请检查是否有障碍", now)
         if remaining <= .001:
             self.stopping = True
         if self.stopping:
-            if max(map(abs, velocity)) < .005:
-                if self.settled_since is None:
-                    self.settled_since = now
-                self.done = now - self.settled_since >= .16 and dt > 0
-            else:
-                self.settled_since = None
-            if self.done and abs(remaining) > .003:
-                raise ValueError("底盘步进未在目标范围停稳")
-            return self._zero
+            return self._settle(now, dt, velocity)
 
-        # Reserve one control interval for response lag. Approach at a low
-        # speed near the goal. Never reverse or accelerate to recover a stall.
-        maximum = math.sqrt(2 * .11 * max(0., remaining - .02*abs(velocity[self.axis])))
-        target = min(self.speed, maximum, max(.0035, 3.4*remaining))
+        # Reserve response travel as well as braking distance. Solve
+        # v * response + v² / (2 * decel) <= remaining for the speed cap.
+        # The reserve concerns drive dynamics, never feedback age or clocks.
+        decel, response = .11, .40
+        maximum = math.sqrt((decel * response)**2 + 2 * decel * remaining) - decel * response
+        target = min(self.speed, maximum)
         period = min(.025, elapsed)
         self.command = max(self.command - .18*period, min(target, self.command + .14*period))
         if remaining > .001 and self.command*elapsed > remaining:

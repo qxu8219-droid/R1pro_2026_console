@@ -465,6 +465,8 @@ class Guard:
         self.serial = self.next_report = self.next_output = self.next_brake = 0
         self.pulse_deadline = self.last_pulse = self.arm_deadline = 0
         self.velocity = ZERO
+        self.brake_requested = False
+        self.braked_stamp = 0
         self.epoch = None
 
     def stop(self):
@@ -497,6 +499,7 @@ class Guard:
             self.jog = self.grip = self.step = self.epoch = None
             self.completed.clear()
             self.velocity = ZERO
+            self.brake_requested = False
             try:
                 self.bridge.close()
             finally:
@@ -519,8 +522,10 @@ class Guard:
         if (self.jog or self.grip) and not stationary(sample["data"]["feedback"]):
             raise Rejected("底盘未静止，已停止上肢动作")
         ages = sample["data"]["ros"]["feedback_age_s"]
-        if self.step and ages["chassis"] >= 0.10:
+        if (self.step or self.brake_requested) and ages["chassis"] >= 0.10:
             raise Rejected("底盘速度反馈过期")
+        if self.brake_requested and not self.step and not stationary(sample["data"]["feedback"]):
+            raise Rejected("已请求制动的底盘再次移动")
         if self.jog:
             self.check_arm(sample, self.jog.side)
             if separation(self.jog.torso, sample["torso"]) > 0.003:
@@ -540,6 +545,15 @@ class Guard:
     def step_fields(self):
         return dict(dir=self.step.dir, mm=self.step.mm, traveled_mm=self.step.traveled_mm)
 
+    def resume_chassis(self, stamp):
+        if self.brake_requested:
+            # An idle heartbeat, a queued pre-stop request or arm motion
+            # cannot release a brake requested by a previous distance step.
+            if stamp <= self.braked_stamp:
+                raise Rejected("底盘指令早于停稳确认")
+            self.brake_requested = False
+            self.next_brake = self.next_report = 0
+
     def complete(self, key, fields, message):
         self.completed[key] = dict(active=False, status="done", progress=1., **fields)
         self.next_report = 0
@@ -550,7 +564,8 @@ class Guard:
         reason = self.block or readiness(sample, self.enabled)
         if mode == "arming":
             reason = "正在等待 ROS 控制接口"
-        state = dict(mode=mode, brake_engaged=None, has_owner=bool(self.lock), is_owner=bool(self.lock))
+        state = dict(mode=mode, brake_engaged=None, brake_requested=self.brake_requested,
+                     has_owner=bool(self.lock), is_owner=bool(self.lock))
         motions = {key: dict(active=False, status="idle", progress=0.)
                    for key in ("step", "arm_jog", "ee_step")}
         motions.update(self.completed)
@@ -559,7 +574,8 @@ class Guard:
             motions[self.jog.key] = dict(active=True, status=phase, progress=self.jog.progress,
                                          **self.jog.fields)
         if self.step:
-            motions["step"] = dict(active=True, status="running", progress=self.step.progress,
+            phase = "holding" if self.step.stopping else "running"
+            motions["step"] = dict(active=True, status=phase, progress=self.step.progress,
                                    **self.step_fields())
         motions["ee_step"] = dict(motions["ee_step"], reason=self.ik.reason)
         data = dict(sample["data"], state=state, grip={"active": bool(self.grip)}, **motions,
@@ -680,6 +696,8 @@ class Guard:
                 raise Rejected("无效的底盘指令")
             if direction != "stop" and (self.jog or self.grip or self.step):
                 raise Rejected("不能同时执行手动移动和步进动作")
+            if direction != "stop":
+                self.resume_chassis(stamp)
             x, y, z = DIRECTIONS[direction]
             self.velocity = x * speed, y * speed, z * TURN_SPEED[speed]
             self.last_pulse = now
@@ -700,6 +718,7 @@ class Guard:
             except ValueError as exc:
                 raise Rejected(str(exc)) from exc
             self.step_bound = tuple(x * speed for x in DIRECTIONS[direction])
+            self.resume_chassis(stamp)
             self.send(event("info", f"开始底盘步进 {mm} mm"))
             return
         side, delta = cmd.get("arm"), cmd.get("delta")
@@ -742,7 +761,9 @@ class Guard:
             return
         self.next_output = max(self.next_output + PERIOD, now + 0.5 * PERIOD)
         velocity = self.velocity
+        notice = None
         if self.step:
+            stopping = self.step.stopping
             try:
                 velocity = self.step.update(sample, now)
             except ValueError as exc:
@@ -750,14 +771,31 @@ class Guard:
             if (not isinstance(velocity, (tuple, list)) or not vector(list(velocity), 3)
                     or any(not min(0, cap) <= value <= max(0, cap)
                            for value, cap in zip(velocity, self.step_bound))
-                    or (self.step.done and any(velocity))):
+                    or ((self.step.stopping or self.step.done or self.step.warning) and any(velocity))):
                 raise Rejected("底盘步进速度或方向异常")
+            if self.step.stopping and not stopping:
+                self.next_report = 0
+            if self.step.warning and not self.brake_requested:
+                self.brake_requested = True
+                self.next_report = 0
+                notice = (f"{self.step.warning} · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
+                          "已请求零速和制动，等待停稳")
         self.bridge.drive(*velocity)
-        if now >= self.next_brake:
-            self.bridge.brake(False)
+        if now >= self.next_brake or (self.step and self.brake_requested):
+            self.bridge.brake(self.brake_requested)
             self.next_brake = now + 0.1
+        if notice:
+            self.send(event("warn", notice))
         if self.step and self.step.done:
-            self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
+            if self.step.warning:
+                self.completed["step"] = dict(active=False, status="incomplete",
+                                              progress=self.step.progress, **self.step_fields())
+                self.braked_stamp = self.serial
+                self.next_report = 0
+                self.send(event("info", f"底盘反馈已停稳 · 目标 {self.step.mm} mm，估算 {self.step.traveled_mm:.1f} mm，"
+                                        "保留控制权，继续请求制动"))
+            else:
+                self.complete("step", self.step_fields(), f"底盘步进完成，估算位移 {self.step.traveled_mm:.1f} mm")
             self.step = None
         if self.jog:
             job = self.jog

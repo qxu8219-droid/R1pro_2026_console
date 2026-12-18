@@ -85,7 +85,8 @@ class GuardTests(unittest.TestCase):
         # Synthetic FK for guard tests. Drive agreement independently by
         # overriding this return path in the mismatch regressions.
         self.ik.tip_position.side_effect = lambda side, q, torso: self.b.fb["ee_" + side]["pos"].copy()
-        self.step = Mock(dir="left", mm=40, progress=0.0, traveled_mm=0.0, done=False)
+        self.step = Mock(dir="left", mm=40, progress=0.0, traveled_mm=0.0, done=False,
+                         warning="", stopping=False)
         self.step.update.return_value = (0.0, 0.025, 0.0)
         for name, obj in [("ArmKinematics", self.ik), ("DistanceStep", self.step)]:
             factory = patch.object(guard, name, return_value=obj)
@@ -1486,6 +1487,65 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
         self.assert_released()
         self.assertIsNone(self.guard.step)
+
+    def coasting_step(self):
+        self.arm()
+        with patch.object(guard, "DistanceStep", DistanceStep):
+            self.command("step", dir="forward", mm=50, speed=.06)
+        self.b.fb["chassis"]["vx"] = .06
+        for _ in range(44):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertTrue(self.guard.step.stopping)
+        self.assertNotIn("step", self.guard.completed)
+        self.assertIn(("brake", True), self.b.sent)
+        self.assertEqual([m for m in self.b.sent if m[0]=="drive"][-1], ("drive", 0, 0, 0))
+
+    def test_medium_overrun_brakes_until_fresh_stop_then_keeps_session(self):
+        self.coasting_step()
+        first_brake = self.b.sent.index(("brake", True))
+        self.assertEqual(self.out[-1]["data"]["step"]["status"], "holding")
+        self.assertTrue(self.out[-1]["data"]["state"]["brake_requested"])
+        self.b.fb["chassis"]["vx"] = 0.
+        for i in range(20):
+            self.pulse()
+            if i < 7:
+                self.assertIsNotNone(self.guard.step)
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.step)
+        self.lock.return_value.close.assert_not_called()
+        result = self.guard.completed["step"]
+        self.assertEqual(result["status"], "incomplete")
+        self.assertLess(result["progress"], 1.)
+        self.assertAlmostEqual(result["traveled_mm"], 55.44)
+        self.assertTrue(all(m in (("drive", 0, 0, 0), ("brake", True))
+                            for m in self.b.sent[first_brake:]))
+        warnings = [m["message"] for m in self.out if m.get("level") == "warn"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("范围", warnings[0])
+        self.assertFalse(any("底盘步进完成" in m.get("message","") for m in self.out))
+        self.pulse("left")
+        self.assertIn(("drive", 0, .03, 0), self.b.sent)
+        self.assertIn(("brake", False), self.b.sent[first_brake:])
+
+    def test_repeated_motion_after_brake_is_not_a_distance_warning(self):
+        self.coasting_step()
+        for _ in range(15):
+            self.pulse()
+            if not self.guard.enabled:
+                break
+        self.assertFalse(self.guard.enabled)
+        self.assertFalse(self.b.opened)
+        self.assertGreaterEqual(self.b.sent.count(("brake", True)), 10)
+        self.assertIn("停稳", self.out[-1]["message"])
+
+    def test_feedback_loss_while_step_is_settling_releases_control(self):
+        self.coasting_step()
+        self.b.ros["feedback_age_s"]["chassis"] = .1
+        self.pulse()
+        self.assertFalse(self.guard.enabled)
+        self.assertFalse(self.b.opened)
+        self.assertIn("底盘速度反馈过期",self.out[-1]["message"])
 
     def test_step_clock_drift_disarms_and_brakes(self):
         self.b.fb["chassis"]["stamp_s"] = 600.
