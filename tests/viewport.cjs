@@ -8,7 +8,8 @@ const os = require('node:os')
 if (process.versions.electron) {
   const {app, BrowserWindow} = require('electron')
   app.whenReady().then(() => {
-    const win = new BrowserWindow({width:1360, height:900, webPreferences:{sandbox:true}})
+    // Keep the test window inside the default 1280px Xvfb screen.
+    const win = new BrowserWindow({width:1240, height:900, webPreferences:{sandbox:true}})
     win.loadURL('about:blank')
   })
 } else {
@@ -85,12 +86,10 @@ async function main(){
     await page.clock.install({time:clockStart})
     await page.addInitScript(mockRobot, require('../src/protocol.ts').simulated())
     await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname,'../dist/index.html')).href)
-    const badge = name => page.locator('.scene-tag').getByText(name,{exact:true}).waitFor()
+    const badge = (name,options) => page.locator('.scene-tag').getByText(name,{exact:true}).waitFor(options)
     const click = name => page.getByRole('button',{name,exact:true}).click()
     const waitRequest = n => page.waitForFunction(n=>window.fixture.requests.length===n,n)
     async function silhouette() {
-      // A label update can precede the WebGL compositor by a frame under Xvfb.
-      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
       // Crop status labels, controls and the fading toast out of the comparison.
       const {x,y,width,height}=await page.locator('.canvas canvas').boundingBox()
       const image=await page.screenshot({clip:{x:x+65,y:y+70,width:width-130,height:height-150}})
@@ -102,12 +101,31 @@ async function main(){
         return area
       },'data:image/png;base64,'+image.toString('base64'))
     }
-    await badge('外观示意')
+    async function stableFrame(expected) {
+      // The renderer clock is simulated. Its animation frames cannot fence
+      // the actual Xvfb compositor or a cold software GPU. Use host time
+      // and require three consistent, non-empty paints at the same size.
+      const samples=[]
+      const deadline=performance.now()+15000
+      await page.evaluate(()=>document.fonts.ready.then(()=>true))
+      do {
+        const size=await page.locator('.canvas canvas').evaluate(c=>
+          [c.clientWidth,c.clientHeight,c.width,c.height].join('x'))
+        const area=await silhouette()
+        samples.push({size,area})
+        const last=samples.slice(-3)
+        if(last.length===3&&last.every(f=>f.size===size&&f.area>100&&Math.abs(f.area-area)<area*.005)&&
+          (!expected||(size===expected.size&&Math.abs(area-expected.area)<expected.area*.02)))return {size,area}
+        await new Promise(resolve=>setTimeout(resolve,80))
+      }while(performance.now()<deadline)
+      assert.fail('Model did not stabilize: '+JSON.stringify({expected,last:samples.slice(-6)}))
+    }
+    // Shader compilation can block the first React commit. Only give the
+    // initial page load more time, not the simulated control deadlines.
+    await badge('外观示意',{timeout:30000})
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),0)
-    // On a cold software GPU the first screenshot can still be blank.
-    // Use the same bounded frame retries as the disconnect check below.
-    let idle = await silhouette()
-    for(let i=0;i<5&&idle<=100;i++)idle=await silhouette()
+    const baseline=await stableFrame()
+    const idle=baseline.area
     assert.ok(idle>100,'the initial model should be painted')
     await page.evaluate(()=>window.fixture.start())
     await waitRequest(1)
@@ -134,10 +152,10 @@ async function main(){
     await page.evaluate(()=>{window.fixture.status.data.ros.feedback_age_s.arm_right=.01})
     await badge('关节同步')
     assert.ok(await page.locator('.enable-zone button').isEnabled())
-    const before = await silhouette()
+    const {area:before} = await stableFrame()
     await page.evaluate(()=>{window.fixture.status.data.feedback.arm_left.pos[0]=1.5})
     await page.waitForTimeout(400)
-    const moved = await silhouette()
+    const {area:moved} = await stableFrame()
     const delta = Math.abs(before-moved)
     assert.ok(delta>100,'the synthetic arm should move')
     await page.evaluate(()=>{
@@ -146,7 +164,8 @@ async function main(){
     })
     await badge('姿态已冻结')
     await page.waitForTimeout(200)
-    assert.ok(Math.abs(moved-await silhouette())<delta*.1,'expired torso must freeze the entire pose')
+    const {area:frozen} = await stableFrame()
+    assert.ok(Math.abs(moved-frozen)<delta*.1,'expired torso must freeze the entire pose')
     await page.evaluate(()=>{window.fixture.status.data.ros.feedback_age_s.torso=.01})
     await badge('关节同步')
     // No newer packets. The remaining 50 ms must elapse locally without
@@ -168,8 +187,7 @@ async function main(){
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),3)
     await page.evaluate(()=>window.fixture.end())
     await badge('外观示意')
-    let restored=await silhouette()
-    for(let i=0;i<5&&Math.abs(idle-restored)>=idle*.02;i++)restored=await silhouette()
+    const {area:restored}=await stableFrame(baseline)
     assert.ok(Math.abs(idle-restored)<idle*.02,`disconnect must restore the offline model (${idle} vs ${restored})`)
     assert.deepEqual(await page.evaluate(()=>window.fixture.commands),[])
     // Run all heartbeats and telemetry intervals while crossing each dismissal
