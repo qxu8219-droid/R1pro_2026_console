@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+- 正式版本标签发布后自动构建 Ubuntu、Windows、Mac Apple 芯片和 Mac Intel 安装包。各平台通过包内检查和模拟测试后，向同一 GitHub Release 上传 8 个安装包和 `SHA256SUMS`。可从主线为已有标签补发，保留已有文件。
+
 ## [v2.0.0] · 2026-12-18
 
 应用版本为 `2.0.0`。[发布说明与迁移步骤](docs/releases/v2.0.0.md) · [离线验证记录](docs/precision-motion.md)

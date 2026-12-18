@@ -10,17 +10,18 @@
 
 ## 给同事使用
 
-公开 Release 提供源码。团队从对应标签构建并验收安装包后，按系统选择一个包，同时提供 [操作卡](docs/操作卡.md)、[配置模板](configs/robot.example.json) 和 `SHA256SUMS`。客户端无需另外安装 ROS、Python 或 Node.js。
+打开 [GitHub 最新版本](https://github.com/qxu8219-droid/R1pro_2026_console/releases/latest)，展开 **Assets**，按下表选择一个安装包。文件名以 `R1-Console-版本号-` 开头。需要旧版时请从[版本列表](https://github.com/qxu8219-droid/R1pro_2026_console/releases)选择对应版本。客户端无需另外安装 ROS、Python 或 Node.js。模拟练习无需设备配置。
 
-| 系统 | 文件 | 打开方式 |
+| 系统 | 安装包后缀 | 打开方式 |
 | --- | --- | --- |
-| Ubuntu x86_64 | `R1-Console-2.0.0-linux-amd64.deb` | 用系统软件安装器打开，安装后从应用菜单打开 R1 Console |
-| Ubuntu x86_64 | `R1-Console-2.0.0-linux-x86_64.AppImage` | 保留执行权限后直接打开，需系统支持 FUSE |
-| Windows x64 | `R1-Console-2.0.0-win-x64.zip` | 完整解压后运行 `R1 Console.exe`，保留同级文件 |
-| macOS · Apple 芯片 | `R1-Console-2.0.0-mac-arm64.zip` | 解压后打开 `R1 Console.app` |
-| macOS · Intel | `R1-Console-2.0.0-mac-x64.zip` | 同上 |
+| Ubuntu x86_64 | `linux-amd64.deb` 或 `linux-x86_64.AppImage` | 用软件安装器打开 deb，或给 AppImage 添加执行权限并直接运行 |
+| Windows x64 | `win-x64.exe` 或 `win-x64.zip` | 运行安装程序，或完整解压后打开 `R1 Console.exe` |
+| macOS · Apple 芯片 | `mac-arm64.dmg` 或 `mac-arm64.zip` | 打开磁盘映像并将应用拖到“应用程序”，或解压后打开 `R1 Console.app` |
+| macOS · Intel | `mac-x64.dmg` 或 `mac-x64.zip` | 同上。可在“关于本机”中查看芯片或处理器 |
 
-以上是团队内部构建的文件名。Windows 和 macOS 本轮尚未在目标系统验收。跨平台构建未使用团队签名证书，未完成 Apple 公证，系统策略可能阻止运行。正式分发前请在对应平台构建、签名、验收，核对校验值。不要关闭系统安全防护。
+下载同一版本的 `SHA256SUMS`，对照文件名核对摘要。Ubuntu 用 `sha256sum 文件名`，macOS 用 `shasum -a 256 文件名`，Windows PowerShell 用 `Get-FileHash 文件名 -Algorithm SHA256`。若只有 Source code，请等待打包完成，源码压缩包不能直接安装。
+
+**签名与验证范围**　当前构建没有团队代码签名证书。Mac 应用使用临时签名，未经 Apple 公证，Windows 安装包未签名。若系统策略拦截，请联系团队管理员，不要关闭系统安全防护。自动化仅验证离线模拟，实际设备使用前请阅读[操作卡](docs/操作卡.md)。
 
 若 Ubuntu 不支持 FUSE 挂载，可以在 AppImage 文件所在目录使用解包运行模式。
 
@@ -125,7 +126,7 @@ source /opt/ros/humble/setup.bash
 python3 -B tests/ros_loopback.py
 ```
 
-运行 `npm run package` 构建当前系统默认安装包，输出在 `release/`。GitHub Actions 提供手动跨平台构建流程。发布标签会触发公开源码发布，参阅[版本与回退规则](CONTRIBUTING.md)。更换设备或重刷系统时先核对新公钥、SDK、话题和关节限位，再更新本地配置。
+运行 `npm run package` 构建当前系统默认安装包，输出在 `release/`。正式版本标签会触发 GitHub Actions，在对应 Release 发布源码、各平台安装包和 SHA-256 清单。试打包和补发流程参阅[版本与回退规则](CONTRIBUTING.md)。更换设备或重刷系统时先核对新公钥、SDK、话题和关节限位，再更新本地配置。
 
 ### 参考
 
