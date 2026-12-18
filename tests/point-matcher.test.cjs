@@ -163,4 +163,94 @@ test('Conflicting valid pairs cannot be averaged to hide a depth spread over 20 
     close(query({head_left:images.head_left,head_right:blank,wrist_right:blank,wrist_left:blank,[id]:images[id]}),[x,.06,.47],.01)
   }
   assert.throws(()=>query(images),/不一致/)
+  assert.throws(()=>new PointMatcher(l,images).feature({camera:'head_left',u:160,v:120}),/不一致/)
+})
+
+test('Automatic selection resolves a single repeatable feature in the two textured views only',()=>{
+  const im=noise(), matcher=pair(im,shift(im,20))
+  const found=matcher.feature()
+  assert.deepEqual(found,matcher.feature())
+  assert.deepEqual(found.marks.map(m=>m.camera),['head_left','head_right'])
+  assert.ok(Math.abs(found.target[0]-1.3)<.005)
+  const [left,right]=found.marks
+  assert.ok(Math.hypot(left.u-160,left.v-120)<90)
+  close([left.u-right.u,left.v-right.v],[20,0],.1)
+  for(const {camera,u,v} of found.marks)close(matcher.project(camera,found.target),[u,v],.1)
+  assert.equal(matcher.feature('head_right').marks[0].camera,'head_right')
+  assert.throws(()=>matcher.feature('wrist_right'),'cannot switch sources when a camera is specified')
+})
+
+test('A precise seed stays put; a flat seed may snap to a verified nearby corner only',()=>{
+  const im=noise()
+  const exact={camera:'head_left',u:136.5,v:100}
+  const precise=pair(im,shift(im,20)).feature(exact)
+  assert.deepEqual(precise.marks[0],exact)
+  const seed={camera:'head_left',u:160,v:120}
+  // A dim but textured centre that already matches must stay on the feature.
+  for(let y=-3;y<=3;y++)for(let x=-3;x<=3;x++)im[(120+y)*width+160+x]=x<0?99:111
+  const dim=pair(im,shift(im,20))
+  close(dim.point(seed.camera,seed.u,seed.v),[1.3,.06,.47],.005)
+  assert.deepEqual(dim.feature(seed).marks[0],seed)
+  // The centre is now flat, surrounded by distinctive details.
+  for(let y=-3;y<=3;y++)for(let x=-3;x<=3;x++)im[(120+y)*width+160+x]=105
+  const matcher=pair(im,shift(im,20))
+  assert.throws(()=>matcher.point(seed.camera,seed.u,seed.v))
+  const found=matcher.feature(seed)
+  const from=found.marks[0]
+  assert.equal(from.camera,seed.camera)
+  const dist=Math.hypot(from.u-seed.u,from.v-seed.v)
+  assert.ok(dist>0&&dist<=Math.ceil(width*.01))
+  close([found.marks[1].u,found.marks[1].v],[from.u-20,from.v],.1)
+  assert.ok(Math.abs(found.target[0]-1.3)<.005)
+  for(let y=-24;y<=24;y++)for(let x=-24;x<=24;x++)im[(120+y)*width+160+x]=105
+  assert.throws(()=>pair(im,shift(im,20)).feature(seed),'must not jump outside the search neighbourhood')
+})
+
+test('No feature is reported for flat, ambiguous or occluded detail, even if the background matches',()=>{
+  const im=noise(), blank=new Uint8Array(im.length)
+  const repeated=im.map((_,i)=>im[Math.floor(i/width)*width+i%12])
+  for(const matcher of [pair(blank,blank),pair(im,blank),pair(repeated,shift(repeated,20))]){
+    assert.throws(()=>matcher.feature())
+    assert.throws(()=>matcher.feature({camera:'head_left',u:160,v:120}))
+  }
+  const right=shift(im,20)
+  for(let y=-3;y<=3;y++)for(let x=-3;x<=3;x++)right[(120+y)*width+140+x]=0
+  const matcher=pair(im,right)
+  assert.throws(()=>matcher.feature({camera:'head_left',u:160,v:120}))
+  for(const seed of [null,'__proto__',{camera:'head_left',u:-1,v:120},{camera:'head_left',u:160,v:NaN}]){
+    assert.throws(()=>matcher.feature(seed))
+  }
+})
+
+test('The feature can originate in a wrist, with no invented marks for unavailable views',()=>{
+  const l=lenses(),target=[1.3,-.035,.51]
+  const images=Object.fromEntries(ids.map(k=>[k,k.startsWith('wrist')?
+    plane(l[k],target[0],target).pixels:new Uint8Array(width*height)]))
+  const matcher=new PointMatcher(l,images)
+  for(const seed of [undefined,'wrist_right']){
+    const {target:xyz,marks}=matcher.feature(seed)
+    assert.deepEqual(marks.map(m=>m.camera).sort(),['wrist_left','wrist_right'])
+    if(seed)assert.equal(marks[0].camera,seed)
+    assert.ok(Math.abs(xyz[0]-1.30)<.009)
+    for(const p of marks)close(matcher.project(p.camera,xyz),[p.u,p.v],.1)
+  }
+})
+
+test('Do not snap a flat click between foreground and background to an arbitrary depth',()=>{
+  const l=lenses(),w=1920,h=256
+  for(const name of ids){
+    l[name].image_size=[w,h]
+    l[name].K=[[400,0,960],[0,400,128],[0,0,1]]
+  }
+  const a=new Uint8Array(w*h).fill(116), b=a.slice(), values=noise()
+  // Two clear details inside the local search circle, at 0.8 and 1.2 metres.
+  let i=0
+  for(const [x,d] of [[943,60],[977,40]])for(let y=123;y<=133;y++){
+    for(let u=x-5;u<=x+5;u++)a[y*w+u]=b[y*w+u-d]=values[i++]
+  }
+  const matcher=pair(a,b,l)
+  for(const [u,depth] of [[943,.9],[977,1.3]]){
+    assert.ok(Math.abs(matcher.point('head_left',u,128)[0]-depth)<.01)
+  }
+  assert.throws(()=>matcher.feature({camera:'head_left',u:960,v:128}),/深度/)
 })

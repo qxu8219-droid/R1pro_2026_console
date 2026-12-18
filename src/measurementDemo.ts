@@ -1,5 +1,6 @@
 import {PerspectiveCamera, Ray, Vector3} from 'three'
 import type {CameraId, XYZ} from './protocol'
+import type {Pixel} from './triangulate'
 
 // Synthetic workbench in base_link, in metres. Both the artwork and picking
 // use the same convex faces. No camera files, GPU context or ROS session.
@@ -148,5 +149,33 @@ export function createDemo(){
     return {origin:views[camera],direction:cameras[camera].direction(u,v).toArray()}
   }
   function project(camera:CameraId,world:XYZ){return cameras[camera].projectPoint(world)}
-  return {images,width,height,point,ray,project}
+  function feature(seed?:CameraId|Pixel):{target:XYZ,marks:Pixel[]} {
+    const source=typeof seed==='string'?seed:seed?.camera??'head_left'
+    const ids=Object.keys(cameras) as CameraId[]
+    if(!ids.includes(source))throw Error('请选择有效相机')
+    // All practice cameras look at the bullseye on the cylinder.
+    const click=typeof seed==='object'?seed:{u:width/2,v:height/2}
+    const hit=point(source,click.u,click.v)
+    if(!hit)throw Error('请点击物品表面或工作台')
+    let target=hit, radius=width*.01
+    for(const {x,y,z} of pieces){
+      // Snap only on the marked face, never across a depth boundary.
+      if(Math.abs(hit[2]-z)>1e-6)continue
+      const [u,v]=project(source,[x,y,z])
+      const distance=Math.hypot(u-click.u,v-click.v)
+      if(distance<=radius){
+        target=[x,y,z]
+        radius=distance
+      }
+    }
+    const marks:Pixel[]=[]
+    for(const camera of [source,...ids.filter(id=>id!==source)]){
+      const [u,v]=project(camera,target)
+      const surface=point(camera,u,v)
+      if(surface&&surface.every((value,i)=>Math.abs(value-target[i])<1e-6))marks.push({camera,u,v})
+    }
+    if(marks.length<2||marks[0].camera!==source)throw Error('请选择至少两个镜头可见的特征点')
+    return {target,marks}
+  }
+  return {images,width,height,point,ray,project,feature}
 }

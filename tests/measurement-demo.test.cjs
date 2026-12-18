@@ -41,3 +41,43 @@ test('Camera-specific picking rejects the background and out-of-image pixels',()
     }
   }
 })
+
+test('Automatic selection returns one reproducible visible marker with the requested source first',()=>{
+  const demo=createDemo()
+  const automatic=demo.feature()
+  assert.deepEqual(automatic.target,[.59,0,.84])
+  assert.deepEqual(demo.feature(),automatic)
+  for(const camera of ids){
+    const {target,marks}=demo.feature(camera)
+    assert.deepEqual(target,automatic.target)
+    assert.equal(marks[0].camera,camera)
+    assert.deepEqual(new Set(marks.map(p=>p.camera)),new Set(ids))
+    for(const p of marks)assert.ok(Math.hypot(p.u-500,p.v-400)<1e-6)
+  }
+})
+
+test('An approximate click snaps to the blue marker, with different corresponding pixels per view',()=>{
+  const demo=createDemo()
+  const {target,marks}=demo.feature({camera:'head_left',u:247,v:285})
+  assert.deepEqual(target,[.694,.158,.865])
+  assert.equal(marks.length,4)
+  const expected=[[241,281],[281,251],[129,367],[404,234]]
+  for(const {camera,u,v} of marks){
+    const [x,y]=expected[ids.indexOf(camera)]
+    assert.ok(Math.hypot(x-u,y-v)<1)
+  }
+  const further={camera:'head_left',u:255,v:281}
+  assert.deepEqual(demo.feature(further).target,demo.point('head_left',255,281))
+})
+
+test('Only reprojected surfaces visible along their own ray receive a marker',()=>{
+  const demo=createDemo()
+  const {target,marks}=demo.feature({camera:'head_left',u:20,v:420})
+  assert.ok(Math.abs(target[2]-.73)<1e-6)
+  const [x,y]=demo.project('wrist_right',target)
+  assert.ok(demo.point('wrist_right',x,y)[2]>.73,'occluded by an object')
+  assert.ok(demo.project('wrist_left',target)[0]<0,'outside left wrist image')
+  assert.deepEqual(marks.map(p=>p.camera),['head_left','head_right'])
+  for(const bad of [{camera:'head_left',u:100,v:260},{camera:'head_left',u:0,v:0},
+      {camera:'head_left',u:NaN,v:10},'unknown'])assert.throws(()=>demo.feature(bad))
+})

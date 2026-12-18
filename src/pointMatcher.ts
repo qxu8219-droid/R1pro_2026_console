@@ -1,4 +1,5 @@
 import type {CameraId, XYZ} from './protocol'
+import type {Pixel} from './triangulate'
 
 export type Lens={
   model:string
@@ -10,6 +11,7 @@ export type Lens={
 type UV=[number,number]
 const cameras:CameraId[]=['head_left','head_right','wrist_left','wrist_right']
 const invalid='四路相机标定无效或与图像尺寸不符'
+const minCentreStd=4
 const outOfView='选点靠近边缘或超出镜头有效范围'
 const dot=(a:XYZ,b:XYZ)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
 const sub=(a:XYZ,b:XYZ):XYZ=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]]
@@ -213,14 +215,63 @@ function triangulate(source:View,other:View,pixel:UV){
   const normal=source.fish===other.fish?unit(addScaled(source.axis,other.axis,1)):
     (source.fish?other.axis:source.axis)
   const {point,range}=sweep(source,other,pixel,normal)
-  const reverse=sweep(other,source,other.pixel(point),normal)
+  const observed=other.pixel(point)
+  const reverse=sweep(other,source,observed,normal)
   const back=source.pixel(reverse.point)
   if(Math.hypot(back[0]-pixel[0],back[1]-pixel[1])>.9||Math.hypot(...sub(point,reverse.point))>.02)
     throw Error('双向匹配不一致')
   const centre=patch(source,other,pixel,normal,3,1)
-  if(centre.std<4||centre.score(range)<.7||patch(source,other,pixel,normal,20,1).score(range)<.7)
+  if(centre.std<minCentreStd||centre.score(range)<.7||patch(source,other,pixel,normal,20,1).score(range)<.7)
     throw Error('中心被遮挡或周围纹理不一致')
-  return {point,range}
+  return {point,range,observed}
+}
+
+// Shi–Tomasi response on a 5×5 patch. A strong gradient in just one
+// direction is an edge, not an unambiguous two-dimensional landmark.
+function corner(view:View,u:number,v:number){
+  const {pixels:p,w}=view
+  let xx=0,yy=0,xy=0
+  for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++){
+    const index=(v+j)*w+u+i
+    const x=p[index+1]-p[index-1], y=p[index+w]-p[index-w]
+    xx+=x*x
+    yy+=y*y
+    xy+=x*y
+  }
+  return (xx+yy-Math.hypot(xx-yy,2*xy))/50
+}
+
+function candidates(view:View,seed?:Pixel){
+  const {w,h}=view
+  const x=seed?.u??w/2,y=seed?.v??h/2
+  const radius=seed?Math.min(24,Math.ceil(w*.01)):Math.hypot(w,h)/2
+  // Keep the strongest response per tile, to spend a bounded number of
+  // expensive stereo searches on spatially distinct details.
+  const stride=seed?1:Math.ceil(Math.max(w,h)/400)
+  const cell=seed?Math.max(2,Math.ceil(radius/3)):Math.max(8,Math.ceil(Math.max(w,h)/16))
+  const best=new Map<number,{u:number,v:number,score:number}>()
+  for(let v=Math.max(20,Math.ceil(y-radius));v<=Math.min(h-22,y+radius);v+=stride){
+    for(let u=Math.max(20,Math.ceil(x-radius));u<=Math.min(w-22,x+radius);u+=stride){
+      const r2=((u-x)**2+(v-y)**2)/(radius*radius)
+      if(r2>1)continue
+      const strength=corner(view,u,v)
+      if(strength<144)continue
+      const score=strength/(1+6*r2)
+      const tile=Math.floor(v/cell)*w+Math.floor(u/cell)
+      if(score>(best.get(tile)?.score??0))best.set(tile,{u,v,score})
+    }
+  }
+  return [...best.values()].sort((a,b)=>b.score-a.score).slice(0,seed?6:8)
+}
+
+function flatCentre(view:View,u:number,v:number){
+  let sum=0,squared=0
+  for(let y=v-3;y<=v+3;y++)for(let x=u-3;x<=u+3;x++){
+    const value=view.sample(x,y)
+    sum+=value
+    squared+=value*value
+  }
+  return squared/49-(sum/49)**2<minCentreStd**2
 }
 
 export class PointMatcher {
@@ -247,21 +298,69 @@ export class PointMatcher {
     if(!numbers(world,3))throw Error(outOfView)
     return this.view(camera).pixel(world)
   }
-  point(camera:CameraId,u:number,v:number):XYZ {
+  private match(camera:CameraId,u:number,v:number) {
     const source=this.view(camera)
     source.bearing(u,v)
     const matches=[]
-    for(const other of this.views.values()){
+    for(const [key,other] of this.views){
       if(other===source)continue
-      try {matches.push(triangulate(source,other,[u,v]))}
+      try {matches.push({...triangulate(source,other,[u,v]),camera:key})}
       catch {continue}
     }
     if(!matches.length)throw Error('无法可靠匹配，请选择至少两个镜头可见的清晰细节')
     // All estimates lie on the same source ray. Reject conflicting depths.
-    matches.sort((a,b)=>a.range-b.range)
-    const first=matches[0],last=matches[matches.length-1]
+    const sorted=matches.slice().sort((a,b)=>a.range-b.range)
+    const first=sorted[0],last=sorted[sorted.length-1]
     if(last.range-first.range>.02)throw Error('多视角测量不一致，请重新选点')
-    if(matches.length===2)return addScaled(first.point,sub(last.point,first.point),.5)
-    return matches[Math.floor(matches.length/2)].point
+    const target=matches.length===2?addScaled(first.point,sub(last.point,first.point),.5):
+      sorted[Math.floor(sorted.length/2)].point
+    const marks=[{camera,u,v},...matches.map(({camera,observed:[u,v]})=>({camera,u,v}))]
+    return {target,marks}
+  }
+  point(camera:CameraId,u:number,v:number):XYZ {
+    return this.match(camera,u,v).target
+  }
+  private confirmed(camera:CameraId,u:number,v:number){
+    const result=this.match(camera,u,v)
+    // Only mark observed, reverse-checked matches. Reprojection of the
+    // consensus depth must also agree with the independently matched pixels.
+    for(const p of result.marks){
+      const [x,y]=this.project(p.camera,result.target)
+      if(Math.hypot(p.u-x,p.v-y)>1.5)throw Error('多视角特征位置不一致，请重新选点')
+    }
+    return result
+  }
+  feature(seed?:CameraId|Pixel):{target:XYZ,marks:Pixel[]} {
+    if(seed===null)throw Error(outOfView)
+    const click=typeof seed==='object'?seed:undefined
+    const sources=seed===undefined?cameras:[typeof seed==='string'?seed:seed.camera]
+    for(const camera of sources){
+      const source=this.view(camera)
+      if(click){
+        const {u,v}=click
+        source.bearing(u,v)
+        if(u<20||v<20||u>=source.w-21||v>=source.h-21)throw Error(outOfView)
+        // Never silently move a textured but ambiguous or occluded click
+        // to a nearby background detail. Only flat centres may snap.
+        if(!flatCentre(source,u,v))return this.confirmed(camera,u,v)
+      }
+      let selected:{target:XYZ,marks:Pixel[]}|undefined
+      let near=Infinity,far=-Infinity
+      for(const {u,v} of candidates(source,click)){
+        let result
+        try {result=this.confirmed(camera,u,v)}
+        catch {continue}
+        if(!click)return result
+        // A flat click between two surfaces has no unique depth. Check
+        // all shortlisted corners before snapping to the strongest one.
+        const depth=dot(sub(result.target,source.origin),source.axis)
+        near=Math.min(near,depth)
+        far=Math.max(far,depth)
+        if(far-near>.02)throw Error('附近存在不同深度，请靠近目标上的清晰特征')
+        selected??=result
+      }
+      if(selected)return selected
+    }
+    throw Error(click?'附近没有可靠的共视特征，请点击清晰的角点':'未找到可靠的共视特征，请在目标附近点选')
   }
 }
