@@ -5,7 +5,7 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {createRobot} from './robot'
 import {interpolate, loadRobot, measuredPose, samePose, type LiveRobot, type Pose} from './urdf'
-import {cameraNames, fmt, fresh, type Status} from './protocol'
+import {cameraNames, fmt, type Status} from './protocol'
 
 function disposeMeshes(group:THREE.Object3D) {
   const materials=new Set<THREE.Material>()
@@ -269,7 +269,7 @@ export function Viewport({status,online,visible,pending,report,onBusy}:{status:S
     return ()=>window.removeEventListener('keydown',exit)
   },[])
   const active=connected&&model==='ready'
-  const velocity=fresh(status,'chassis')?status?.data.feedback.chassis:null
+  const velocity=status?.data.feedback.chassis
   return <section className={'stage panel'+(wide?' expanded':'')}>
     <div className="stage-header">
       <div className="view-switch">

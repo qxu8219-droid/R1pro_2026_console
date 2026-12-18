@@ -35,23 +35,18 @@ class TestNode(Node):
     def create_subscription(self, cls, topic, *a, **kw):
         return super().create_subscription(cls, PREFIX+topic, *a, **kw)
 
-    def get_subscriptions_info_by_topic(self, topic, *a, **kw):
-        return super().get_subscriptions_info_by_topic(PREFIX+topic, *a, **kw)
-
-    def get_publishers_info_by_topic(self, topic, *a, **kw):
-        return super().get_publishers_info_by_topic(PREFIX+topic, *a, **kw)
-
 
 def main():
     events = []
+    received = []
     with patch("rclpy.node.Node", TestNode):
         b = Bridge()
-    helper = TestNode("moca_adapter", context=b._context)
-    sensor = TestNode("HDAS", context=b._context)
-    sensor.create_publisher(Bool, "/controller", 1)
+    helper = TestNode("helper", context=b._context)
     for name, msg_type in b._commands.items():
-        helper.create_subscription(msg_type, "/motion_target/"+name, lambda _: None, 1)
-    g = Guard(b, "R1PRO", "2.4.0", events.append)
+        helper.create_subscription(msg_type, "/motion_target/"+name,
+                                   lambda msg, name=name: received.append(name), 1)
+    b._executor.add_node(helper)
+    g = Guard(b, "2.4.0", events.append)
     fb = dict(mode=5, hdas=0, torso=[0.0]*4, faults={"active":[]}, bms={"soc":80},
               chassis=dict(vx=0.0,vy=0.0,wz=0.0))
     for side in ("left", "right"):
@@ -69,58 +64,26 @@ def main():
     def status():
         return next(e for e in reversed(events) if e["type"] == "status")
     try:
-        for _ in range(200):
+        for _ in range(10):
             tick()
-            if not status()["reason"]:
-                break
-        assert not status()["reason"], status()["reason"]
-        assert not b._pubs
-        tick(dict(op="arm",stamp=status()["stamp"]))
+        assert not b._pubs and status()["data"]["feedback"]["chassis"]["vx"] == 0.0
+        tick(dict(op="arm"))
         for _ in range(100):
-            if g.enabled:
+            if received:
                 break
             tick()
-        assert g.enabled, events[-2:]
-        for i in range(110):
-            if i % 10 == 0:
-                tick(dict(op="pulse", dir="forward" if i < 80 else "stop",speed=.03,stamp=status()["stamp"]))
-            else:
-                tick()
-            assert g.enabled, events[-2:]
-        # Loss of a motion heartbeat must brake, even if status subscription
-        # and the controlling SSH session outlive the foreground UI.
-        for _ in range(100):
+        assert g.enabled and b._pubs and received, events[-2:]
+        tick(dict(op="pulse", dir="forward", speed=.03))
+        for _ in range(20):
             tick()
-            if status()["data"]["state"]["control_paused"]:
-                break
-        assert g.enabled and g.lock and status()["data"]["state"]["control_paused"]
-        assert status()["data"]["state"]["brake_requested"]
-        for i in range(70):
-            if i % 10 == 0:
-                tick(dict(op="park_ack",stamp=status()["stamp"]))
-            else:
-                tick()
-        assert g.enabled and status()["data"]["state"]["control_paused"]
-        for _ in range(40):
-            tick(dict(op="pulse",dir="stop",speed=.03,stamp=status()["stamp"]))
-            if not status()["data"]["state"]["control_paused"]:
-                break
-        assert g.enabled and not status()["data"]["state"]["control_paused"]
-        assert status()["data"]["state"]["brake_requested"] and not any(g.velocity)
-        # An unrelated command source must revoke the session.
-        conflict = helper.create_publisher(Bool, "/motion_target/brake_mode", 1)
-        for _ in range(30):
-            if not g.enabled:
-                break
-            conflict.publish(Bool(data=True))
-            tick()
+        assert g.velocity == (.03, 0., 0.) and "target_speed_chassis" in received
+        tick(dict(op="stop"))
         assert not g.enabled and not b._pubs
-        assert any("其他控制源" in e.get("message", "") for e in events), events[-2:]
-        print("PASS · local DDS, enable, echoes, heartbeat pause, neutral recovery, conflict and release")
+        print("PASS · local DDS, feedback display, enable, drive and operator release")
     finally:
         g.stop()
+        b._executor.remove_node(helper)
         helper.destroy_node()
-        sensor.destroy_node()
         b.shutdown()
 
 

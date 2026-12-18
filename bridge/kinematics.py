@@ -195,23 +195,18 @@ def _ik_spline(knots):
 
 class CartesianPath:
     """A C2 joint spline driven by one time law for the entire move."""
-    def __init__(self, knots, reference, limits):
+    def __init__(self, knots, limits):
         if len(knots) < 4 or any(len(row) != 7 or not all(map(math.isfinite, row))
-                                 for row in (*knots, reference)):
+                                 for row in knots):
             raise ValueError("末端轨迹数据无效")
         self.start, self.target = knots[0], knots[-1]
-        self.reference = reference.copy()
-        self.bias = [r-q for r, q in zip(reference, self.start)]
-        if max(map(abs, self.bias)) > math.radians(.3):
-            raise IKPlanRejected("保持目标与关节实测差超过 0.3°，请检查负载与运控")
         self.segments = _ik_spline(knots)
         # A Bezier curve and each derivative stay in their control hull.
-        # Check the full interval for both the measured and command domains.
         for segment in self.segments:
             for row in segment:
-                for q, bias, (lo, hi) in zip(row, self.bias, limits):
-                    if not all(lo + _IK_MARGIN <= v <= hi - _IK_MARGIN for v in (q, q+bias)):
-                        raise IKPlanRejected("末端轨迹或保持参考接近关节限位")
+                for q, (lo, hi) in zip(row, limits):
+                    if not lo + _IK_MARGIN <= q <= hi - _IK_MARGIN:
+                        raise IKPlanRejected("末端轨迹接近关节限位")
 
     def measured(self, s):
         if not 0 <= s <= 1:
@@ -222,11 +217,6 @@ class CartesianPath:
         t = 1-s
         weights = (t**3, 3*t*t*s, 3*t*s*s, s**3)
         return [sum(w*v for w, v in zip(weights, column)) for column in zip(*self.segments[index])]
-
-    def command(self, s):
-        if s == 0:
-            return self.reference.copy()
-        return [q+d for q, d in zip(self.measured(s), self.bias)]
 
     def duration(self, speed, accel, jerk):
         derivatives = [0., 0., 0.]
@@ -301,37 +291,29 @@ class ArmKinematics:
     def solve(self, side, current, axis, mm, torso=None):
         return self._waypoints(side, current, axis, mm, torso, time.monotonic())[-1]
 
-    def plan(self, side, current, axis, mm, torso, reference, limits):
-        """All IK and path validation share the original planning deadline."""
+    def plan(self, side, current, axis, mm, torso, limits):
+        """All IK and path validation share the solver deadline."""
         started = time.monotonic()
         knots = self._waypoints(side, current, axis, mm, torso, started)
-        path = CartesianPath(knots, reference, limits)
+        path = CartesianPath(knots, limits)
         chain = self._chains[side]
         rotation = self._chains["torso"].rotation(torso)
         delta = rotation["xyz".index(axis)] * (mm / 1000.)
         np = self._np
-        # Check the coupled path and the shifted motor reference independently.
         # Never change the measured origin or relax tool attitude to obtain IK.
         samples = 6 * len(path.segments)
-        for actual, evaluate in ((True, path.measured), (False, path.command)):
-            p0, r0, _ = chain.forward(evaluate(0))
-            if not np.isfinite(p0).all() or not np.isfinite(r0).all():
+        p0, r0, _ = chain.forward(path.measured(0))
+        if not np.isfinite(p0).all() or not np.isfinite(r0).all():
+            raise ValueError("末端路径计算数值异常")
+        for i in range(1, samples+1):
+            _ik_check_time(started)
+            fraction = i / samples
+            p, r, _ = chain.forward(path.measured(fraction))
+            error = math.hypot(*(p-p0-delta*fraction))
+            if not math.isfinite(error) or not np.isfinite(r).all():
                 raise ValueError("末端路径计算数值异常")
-            if actual:
-                origin = p0
-            else:
-                path.reference_delta_mm = (rotation @ (p0-origin) * 1000).tolist()
-                if math.hypot(*path.reference_delta_mm) > 3.:
-                    raise IKPlanRejected("保持参考与实测末端距离超过 3 mm，请检查运控")
-            for i in range(1, samples+1):
-                _ik_check_time(started)
-                fraction = i / samples
-                p, r, _ = chain.forward(evaluate(fraction))
-                error = math.hypot(*(p-p0-delta*fraction))
-                if not math.isfinite(error) or not np.isfinite(r).all():
-                    raise ValueError("末端路径计算数值异常")
-                if error > (.00005 if actual else .0004) or np.max(abs(r-r0)) > (.0002 if actual else .005):
-                    raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
+            if error > .00005 or np.max(abs(r-r0)) > .0002:
+                raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
         _ik_check_time(started)
         return path
 

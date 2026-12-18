@@ -101,7 +101,7 @@ async function main(){
     await page.locator('progress').waitFor()
     assert.ok(await btn('左臂').isDisabled())
     assert.ok(await btn('高速').isDisabled())
-    await text('轴向到位')
+    await text('已完成')
     assert.ok((await page.locator('.xyz div').last().textContent()).includes('915.0'))
     await offset.fill('200')
     await btn('高速').click()
@@ -118,7 +118,10 @@ async function main(){
     await page.keyboard.press('Escape')
     await text('只读')
     await btn('使能模拟控制').click()
+    // Losing focus no longer ends control; only an operator stop does.
     await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+    await text('已使能')
+    await page.keyboard.press('Escape')
     await text('只读')
     await btn('设备诊断').click()
     await text('反馈时效')
@@ -148,7 +151,7 @@ async function main(){
     await text('连接真机后可查看实时画面')
     await btn('三维视图').click()
     assert.deepEqual(errors,[])
-    console.log('PASS · Electron login, simulation, hold/release, joint limits, distance, arm, end-effector, gripper, Esc, blur, diagnostics and log')
+    console.log('PASS · Electron login, simulation, hold/release, joint limits, distance, arm, end-effector, gripper, Esc, focus, diagnostics and log')
   } finally {
     await app.close()
     fs.rmSync(profile,{recursive:true,force:true})
