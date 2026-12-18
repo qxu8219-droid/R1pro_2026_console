@@ -288,6 +288,23 @@ class ArmKinematics:
             raise ValueError("末端位置计算异常")
         return position
 
+    def camera_parents(self, joints):
+        """Camera mount frames at exposure, in base_link. No IK or commands."""
+        if self.reason:
+            raise ValueError(self.reason)
+
+        def transform(key):
+            q = self._feedback(key, joints[key])
+            chain = self._chains[key]
+            matrix = self._np.eye(4)
+            matrix[:3, :3] = chain.rotation(q)
+            matrix[:3, 3] = chain.position(q)
+            return matrix
+
+        torso = transform("torso")
+        return {"torso_link4": torso, "left_gripper_link": torso @ transform("left"),
+                "right_gripper_link": torso @ transform("right")}
+
     def solve(self, side, current, axis, mm, torso=None):
         return self._waypoints(side, current, axis, mm, torso, time.monotonic())[-1]
 
