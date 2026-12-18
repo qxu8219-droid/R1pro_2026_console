@@ -1,3 +1,4 @@
+import type {Lens} from './pointMatcher'
 import metadata from '../package.json' with {type:'json'}
 
 export type Side = 'left' | 'right'
@@ -10,7 +11,8 @@ export type XYZ = [number,number,number]
 export type Reading = {target:XYZ,left:XYZ,right:XYZ}
 export type Snapshot = {
   id:string, images:Record<CameraId,string>, sizes:Record<CameraId,[number,number]>,
-  joints:Record<Group,number[]>, left:XYZ, right:XYZ
+  joints:Record<Group,number[]> & {gripLeft:number|null, gripRight:number|null}, left:XYZ, right:XYZ,
+  capturedAt:number, skewMs:number, lenses:Record<CameraId,Lens>|null
 }
 export type Login = {host:string, username:string, password:string}
 export type Group = Side|'torso'
@@ -56,7 +58,6 @@ declare global {
     connect:(options:Login)=>void, disconnect:()=>void, command:(cmd:Command)=>void,
     cameraGrid:(active:boolean)=>Promise<Partial<Record<CameraId,string>>>,
     snapshot:(id:string)=>Promise<Snapshot|{error:string}>,
-    measure:(id:string,camera:CameraId,u:number,v:number)=>Promise<{target:XYZ}|{error:string}>,
     releaseSnapshot:(id:string)=>void,
     camera:(id:string)=>Promise<string|null>, model:()=>Promise<ModelData>,listen:(fn:(msg:Notice)=>void)=>()=>void
   } }

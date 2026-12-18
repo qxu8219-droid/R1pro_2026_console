@@ -32,7 +32,7 @@ function validateCommand(c) {
 function commandFor(name) {
   if (!['guard', 'model', 'camera', 'measure'].includes(name)) throw Error('无效程序')
   const files = name === 'guard' ? ['ros','sdk_model','kinematics','step','guard']
-    : name === 'measure' ? ['sdk_model','kinematics','stereo','capture','measure']
+    : name === 'measure' ? ['sdk_model','kinematics','capture','measure']
     : name === 'model' ? ['sdk_model','model'] : ['camera']
   const source = files.map(f => readFileSync(path.join(__dirname, '../bridge', f + '.py'),'utf8')).join('\n')
   // Keep the combined guard well below the remote shell's single-argument
@@ -211,11 +211,6 @@ class RobotSession {
     this.releaseSnapshot()
     this.measurement = new Measurement(id)
     return this.measurement.capture(this.client,commandFor('measure'),config)
-  }
-  measure(id,camera,u,v) {
-    if (this.closed || !this.readOnly || !this.measurement || this.measurement.id!==id)
-      return {error:'测量快照已失效，请重新采集'}
-    return this.measurement.click(camera,u,v)
   }
   releaseSnapshot(id) {
     if (this.measurement && (id===undefined || this.measurement.id===id)) {

@@ -61,3 +61,9 @@
   .vision-tools .btn {padding-inline:9px}
   .vision-tile span,.vision-tile button {top:7px}
 }
+.vision-modes {display:flex;align-items:center;justify-content:space-between;padding-bottom:12px;gap:8px;color:var(--gray);font-size:12px}
+.vision-modes [role=group] {display:flex;background:#edf1f7;gap:3px;border-radius:8px;padding:3px}
+.vision-modes button {padding:5px 13px;font-size:13px}
+.vision-modes button[aria-pressed=true] {color:var(--blue);background:white;box-shadow:0 1px 3px #38577921;font-weight:600}
+.vision-modes time {font-variant-numeric:tabular-nums}
+@media(max-height:820px){.vision-modes {padding-bottom:8px}.vision-modes button{padding-block:4px}}

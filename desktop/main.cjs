@@ -55,7 +55,6 @@ ipcMain.on('command', (e, cmd) => { if (valid(e)) session?.write(cmd) })
 ipcMain.handle('camera', (e,id) => valid(e) ? session?.camera(id) : null)
 ipcMain.handle('camera-grid', (e,active) => valid(e) && session ? session.cameraGrid(active) : {})
 ipcMain.handle('snapshot', (e,id) => valid(e) && session ? session.snapshot(calibration,id) : {error:'请先连接机器人'})
-ipcMain.handle('measure', (e,id,camera,u,v) => valid(e) && session ? session.measure(id,camera,u,v) : {error:'连接已断开'})
 ipcMain.on('release-snapshot', (e,id) => { if (valid(e) && typeof id==='string') session?.releaseSnapshot(id) })
 ipcMain.handle('model', e => valid(e) ? session?.model() : null)
 app.whenReady().then(() => {

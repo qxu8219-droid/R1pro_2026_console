@@ -46,6 +46,8 @@ def loopback(encoding):
     messages = {"chassis": TwistStamped()}
     for side in ("left", "right", "torso"):
         messages[side] = JointState(position=[0.]*(4 if side == "torso" else 7))
+    # Only one gripper is present; the other is optional.
+    messages["gripLeft"] = JointState(position=[31.])
     size = (640, 480) if encoding == "jpeg" else (1920, 1536)
     # Larger patches avoid exceeding default DDS transport buffers with noise.
     pattern = np.random.default_rng(34).integers(0, 256, (96, 120), dtype=np.uint8)
@@ -81,8 +83,11 @@ def loopback(encoding):
     try:
         with patch.object(capture, "_CAPTURE_TOPICS", topics), patch.object(
                 Node, "create_publisher", metadata_only):
-            views, joints = capture.capture_views({k: list(size) for k in shifts})
-        assert joints == {"left": [0.]*7, "right": [0.]*7, "torso": [0.]*4}
+            views, joints, captured_at, skew_ms = capture.capture_views({k: list(size) for k in shifts})
+        assert joints == {"left": [0.]*7, "right": [0.]*7, "torso": [0.]*4,
+                          "gripLeft": 31., "gripRight": None}
+        assert skew_ms == 0
+        assert 0 <= sensor.get_clock().now().nanoseconds // 1_000_000 - captured_at < 5000
         for name, offset in shifts.items():
             expected = np.roll(texture, offset, axis=1)
             actual = cv2.cvtColor(views[name], cv2.COLOR_BGR2GRAY)

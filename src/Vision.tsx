@@ -1,34 +1,38 @@
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent} from 'react'
 import {CameraOff,Crosshair,Focus,Grid2X2,LoaderCircle,Maximize2,RefreshCw,ScanLine,X} from 'lucide-react'
 import {cameraNames,fresh,motionBusy,type CameraId,type Reading,type Snapshot,type Status,type XYZ} from './protocol'
-import {measuredPose} from './urdf'
 import {createDemo} from './measurementDemo'
+import {LocalMeasurement} from './localMeasurement'
+import {triangulate,type Pixel} from './triangulate'
 import './vision.css'
 
 const cameras=Object.keys(cameraNames) as CameraId[]
-type Pixel = {camera:CameraId,u:number,v:number}
-type Capture = {frame?:Snapshot, candidate?:{shot:Snapshot,arrived:number}, error?:string, loading?:boolean}
-const stale = '关节或底盘反馈已过期'
-type Selection = {pixel?:Pixel, reading?:Reading, error?:string, matching?:boolean}
+type Selection = {marks:Pixel[], reading?:Reading, error?:string, matching?:boolean}
 
 function practiceFrame(s:Status, demo:ReturnType<typeof createDemo>):Snapshot {
   const f=s.data.feedback
   const sizes=Object.fromEntries(cameras.map(name=>[name,[demo.width,demo.height]])) as Snapshot['sizes']
-  return {id:'demo',images:demo.images,sizes,
-    joints:{left:f.arm_left.pos,right:f.arm_right.pos,torso:s.torso!},
+  return {id:'demo',images:demo.images,sizes,lenses:null,capturedAt:Date.now(),skewMs:0,
+    joints:{left:f.arm_left.pos,right:f.arm_right.pos,torso:s.torso!,
+      gripLeft:f.gripper_left.pos,gripRight:f.gripper_right.pos},
     left:f.ee_left.pos as XYZ,right:f.ee_right.pos as XYZ}
 }
 
 // These checks only affect the display of a measurement. They never issue or gate commands.
-function useBlocked(s:Status|null,pending:boolean,received:number) {
+function useCaptureBlock(s:Status|null,pending:boolean,received:number) {
   const [expired,setExpired]=useState<number>()
   // A new UI state (e.g. a just-decoded image) cannot extend the lifetime
   // of a robot sample received earlier, even before this page was opened.
   const deadline=useMemo(()=>{
     if(!s||s.data.dry_run)return Infinity
-    const pose=measuredPose(s,received)
-    if(!pose||!fresh(s,'chassis'))return 0
-    return Math.min(pose.expires,received+350-1000*s.data.ros.feedback_age_s.chassis!)
+    // The jaw opening affects the finger meshes only. Arm and torso
+    // feedback determine the camera poses and gripper link origins.
+    const keys=['arm_left','arm_right','chassis']
+    const ages=s.data.ros.feedback_age_s
+    if(!s.data.ros.online||!keys.every(k=>fresh(s,k))||
+       !s.torso||s.torso.length!==4||!s.torso.every(Number.isFinite)||
+       ages.torso==null||!Number.isFinite(ages.torso)||ages.torso<0)return 0
+    return received+350-1000*Math.max(ages.torso,...keys.map(k=>ages[k]!))
   },[s,received])
   useLayoutEffect(()=>{
     if(!deadline||!Number.isFinite(deadline))return
@@ -39,7 +43,7 @@ function useBlocked(s:Status|null,pending:boolean,received:number) {
   if(pending||s.enabled||s.data.state.mode!=='disarmed'||motionBusy(s))
     return '切页不会停止运动，请手动停控并确认停稳后再测量'
   if(s.data.dry_run)return ''
-  if(expired===deadline||deadline<=performance.now())return stale
+  if(expired===deadline||deadline<=performance.now())return '等待关节与底盘反馈'
   const {vx,vy,wz}=s.data.feedback.chassis
   return [vx,vy,wz].every(x=>Math.abs(x)<.01)?'':'请保持底盘静止'
 }
@@ -67,109 +71,121 @@ function usePreview(active:boolean) {
   return images
 }
 
-function moved(s:Status,frame:Snapshot) {
-  return (['left','right','torso'] as const).some(side=>{
-    const live=side==='torso'?s.torso:s.data.feedback[`arm_${side}`].pos
-    return !live || frame.joints[side].some((q,i)=>Math.abs(q-live[i])>=.005)
-  })
-}
-
 type Props = {status:Status|null, received:number, pending:boolean, loadingModel:boolean, simulate?:()=>void,
+  visible:boolean, frame?:Snapshot, setFrame:(frame:Snapshot|undefined)=>void,
   onReading:(reading:Reading|undefined)=>void}
 
-export function Vision({status:s,received,pending,loadingModel,simulate,onReading}:Props){
+export function Vision({status:s,received,pending,loadingModel,simulate,onReading,visible,frame,setFrame}:Props){
   const demo=useMemo(()=>s?.data.dry_run?createDemo():null,[s?.data.dry_run])
   const [zoom,setZoom]=useState<CameraId|null>(null)
-  const [capture,setCapture]=useState<Capture>({})
-  const [selection,select]=useState<Selection>({})
-  const {frame,loading,candidate}=capture
-  const {pixel,reading,matching}=selection
-  const unavailable=useBlocked(s,pending,received)
-  const previewing=!!s && !demo && !pending && !s.enabled && s.data.state.mode==='disarmed' &&
-    !loadingModel && !frame && !loading && !!(capture.error||unavailable)
+  const [loading,setLoading]=useState(false)
+  const [failure,setFailure]=useState('')
+  const [manual,setManual]=useState(false)
+  const [selection,select]=useState<Selection>({marks:[]})
+  const {marks,reading,matching}=selection
+  const blocked=useCaptureBlock(s,pending,received)
+  const controlling=!!(pending||s?.enabled||(s&&s.data.state.mode!=='disarmed')||motionBusy(s))
+  const previewing=visible && !!s && !demo && !controlling && !loadingModel && !frame && !loading && !!(failure||blocked)
   const preview=usePreview(previewing)
   const cancel=useRef<(()=>void)|null>(null)
+  const local=useRef<LocalMeasurement|null>(null)
   const started=useRef(false)
 
-  function invalidate(error:string){
-    cancel.current?.()
-    setCapture({error})
-    select({})
+  function clear(){
+    select({marks:[]})
+    setFailure('')
   }
   function acquire(){
-    if(!s||unavailable||loadingModel)return
+    if(!s||blocked||loadingModel||loading||!visible)return
     started.current=true
-    cancel.current?.()
-    select({})
+    setFailure('')
     if(demo){
-      setCapture({frame:practiceFrame(s,demo)})
+      clear()
+      setFrame(practiceFrame(s,demo))
       return
     }
     const id=crypto.randomUUID()
-    setCapture({loading:true})
-    let timer=window.setTimeout(()=>invalidate('采集超时，请重新采集'),20000)
-    const release=()=>{
+    setLoading(true)
+    let next:LocalMeasurement|undefined
+    const timer=window.setTimeout(()=>finish('采集超时，请重试'),25000)
+    function finish(error?:string){
+      if(cancel.current!==finish)return
       clearTimeout(timer)
-      window.robot?.releaseSnapshot(id)
       cancel.current=null
+      next?.dispose()
+      window.robot?.releaseSnapshot(id)
+      setLoading(false)
+      if(error)setFailure(error)
     }
-    cancel.current=release
+    cancel.current=finish
     async function load(){
       const result=await window.robot?.snapshot(id)
-      if(cancel.current!==release)return
-      if(!result||'error' in result)return invalidate(result?.error||'无法采集四路快照')
-      if(result.id!==id)return invalidate('快照编号不一致，请重新采集')
-      clearTimeout(timer)
-      timer=window.setTimeout(()=>invalidate('快照已过期，请重新采集'),120000)
-      setCapture({candidate:{shot:result,arrived:performance.now()},loading:true})
+      if(cancel.current!==finish)return
+      if(!result||'error' in result)return finish(result?.error||'无法采集四路快照')
+      if(result.id!==id)return finish('快照编号不一致，请重新采集')
+      next=new LocalMeasurement()
+      await next.load(result)
+      if(cancel.current!==finish)return
+      // Swap only after all four images and their geometry decode successfully.
+      // A failed refresh must not discard a user's existing measurements.
+      local.current?.dispose()
+      local.current=next
+      next=undefined
+      clear()
+      setFrame(result)
+      finish()
     }
-    load().catch(()=>{if(cancel.current===release)invalidate('无法采集四路快照，请重新采集')})
+    load().catch(()=>finish('四路画面或标定无法载入，请检查后重试'))
   }
 
   useEffect(()=>{
-    if(!started.current && !unavailable && !loadingModel)acquire()
-  },[unavailable,loadingModel])
-  useLayoutEffect(()=>()=>{cancel.current?.();onReading(undefined)},[onReading])
+    if(visible&&!frame&&!started.current&&!blocked&&!loadingModel)acquire()
+  },[visible,frame,blocked,loadingModel])
+  useLayoutEffect(()=>()=>{
+    cancel.current?.()
+    local.current?.dispose()
+    onReading(undefined)
+  },[onReading])
   useLayoutEffect(()=>{onReading(reading)},[reading,onReading])
   useLayoutEffect(()=>{
-    if(!candidate)return
-    const timer=window.setTimeout(()=>invalidate(stale+'，请重新采集'),2000)
-    return ()=>clearTimeout(timer)
-  },[candidate])
-  useLayoutEffect(()=>{
-    if(!frame&&!loading)return
-    // A transient gap during decoding/transfer must not cancel the SSH
-    // request. Never expose the returned frame until feedback is fresh.
-    if(loading&&unavailable===stale)return
-    if(!s||unavailable)return invalidate((unavailable||'连接已断开')+'，请重新采集')
-    if(demo)return
-    // Confirm using a status received after the last image packet, never
-    // the last status before a long download.
-    if(candidate&&received<=candidate.arrived)return
-    const shot=frame??candidate?.shot
-    if(shot&&moved(s,shot))return invalidate('机器人姿态已变化，请重新采集')
-    if(candidate)setCapture({frame:candidate.shot})
-  },[s,unavailable,frame,loading,demo,candidate,received])
+    if(!visible||controlling||!s){
+      cancel.current?.()
+      started.current=false
+    }
+    if(controlling||!s){
+      local.current?.dispose()
+      local.current=null
+      setFrame(undefined)
+      clear()
+    }
+  },[visible,controlling,!!s,setFrame])
 
   async function pick(pixel:Pixel){
-    if(!frame||unavailable||matching)return
-    const {camera,u,v}=pixel
-    const pending={pixel,matching:true}
-    select(pending)
-    // Ignore replies arriving after another capture, a clear, or a pose change.
-    function finish(next:Selection){select(current=>current===pending?next:current)}
+    if(!frame||controlling||loading||matching)return
+    setFailure('')
+    const clicks=manual?[...marks.filter(p=>p.camera!==pixel.camera),pixel]:[pixel]
+    if(manual&&clicks.length<2){
+      select({marks:clicks})
+      return
+    }
+    const request={marks:clicks,matching:true}
+    select(request)
+    const finish=(next:Selection)=>select(current=>current===request?next:current)
     try {
-      const target=demo?.point(camera,u,v)
-      const reply=demo?(target?{target}:{error:'请点击物品表面或工作台'}):await window.robot?.measure(frame.id,camera,u,v)
-      if(!reply||'error' in reply)return finish({error:reply?.error||'无法定位选点'})
-      finish({pixel,reading:{target:reply.target,left:frame.left,right:frame.right}})
-    } catch {finish({error:'测量未完成，请重新采集'})}
+      const target=demo?(manual?triangulate(demo,clicks):demo.point(pixel.camera,pixel.u,pixel.v)):
+        await local.current?.point(clicks)
+      if(!target)throw Error('请点击物品表面或工作台')
+      finish({marks:clicks,reading:{target,left:frame.left,right:frame.right}})
+    } catch(error){
+      finish({marks:manual?clicks:[],error:error instanceof Error?error.message:'无法定位选点'})
+    }
   }
-  const controlling=pending||s?.enabled
-  const badge=pending?'申请控制中':s?.enabled?'已使能':demo?'模拟场景':frame?'同步快照':previewing?'仅预览 · 不可测量':!s?'未连接':'只读'
-  const error=controlling?unavailable:capture.error||unavailable||selection.error
-  const tip=loadingModel?'正在加载模型…':candidate?'正在核对拍摄姿态…':loading?'采集四路快照中，请保持机器人与场景静止':matching?
-    '正在匹配其他视角…':reading?'点击其他特征点可重新测量，物品移动后请重新采集':'点击任意画面中至少两个镜头可见的清晰特征点'
+  if(!visible)return null
+  const badge=pending?'申请控制中':controlling?'已使能':demo?'模拟场景':frame?'本地锁定':previewing?'仅预览 · 不可测量':!s?'未连接':'只读'
+  const error=controlling?blocked:failure?(frame?'更新失败，已保留原图。':'')+failure:selection.error||(!frame&&blocked)
+  const tip=loading?'正在采集新的同步画面，请保持机器人与场景静止':matching?'本地计算中…':
+    manual?(marks.length<2?'在至少两个画面中点击同一个特征点，可先放大':'点击其他视角补充同一点，或在原画面重新标记'):
+    reading?'点击新点可继续测量。需要当前场景时请重新采集。':'点击一个清晰特征点，自动在其他画面中匹配'
   return <>
     <section className="panel vision-work">
       <div className="vision-tools">
@@ -177,20 +193,31 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
         <span className={'badge'+(controlling||previewing?' amber':frame?' green':'')}>{badge}</span>
         <div className="push"/>
         {simulate?<button className="btn primary" onClick={simulate}>模拟练习</button>:<>
-          <button className="btn" disabled={!pixel&&!selection.error} onClick={()=>select({})}><X/>清除选点</button>
-          <button className="btn primary" disabled={!!unavailable||loading||loadingModel} onClick={acquire}>
+          <button className="btn" disabled={loading||(!marks.length&&!selection.error)} onClick={clear}><X/>清除选点</button>
+          <button className="btn primary" disabled={!!blocked||loading||loadingModel||matching} onClick={acquire}
+            title={blocked||'采集新的同步画面，成功后替换旧画面与选点'}>
             <RefreshCw className={loading?'spin':''}/>重新采集</button>
         </>}
       </div>
+      <div className="vision-modes">
+        <div role="group" aria-label="测量方式">
+          {['单击匹配','多图选点'].map((label,i)=><button key={label} aria-pressed={manual===!!i}
+            disabled={loading} onClick={()=>{if(manual!==!!i){setManual(!!i);clear()}}}>{label}</button>)}
+        </div>
+        {frame&&<span title={demo?'模拟画面':`四路最大时间差 ${frame.skewMs.toFixed(2)} ms`}>
+          {demo?'模拟工作台':<time dateTime={new Date(frame.capturedAt).toISOString()}>
+            {new Date(frame.capturedAt).toLocaleTimeString('zh-CN',{hour12:false})} 拍摄</time>} · 非实时
+        </span>}
+      </div>
       <div className={'vision-grid'+(zoom?' single':'')}>
         {cameras.map(camera=><CameraTile key={camera} frame={frame} preview={previewing?preview[camera]:undefined} camera={camera} zoom={zoom} setZoom={setZoom}
-          pixel={pixel} loading={loading} pick={pick} failed={()=>invalidate('快照尺寸不匹配或无法解码，请重新采集')}/>)}
+          pixel={marks.find(p=>p.camera===camera)} loading={loading} pick={pick} failed={()=>setFailure('无法显示原图，请重新采集')}/>)}
       </div>
       <div className={'vision-hint'+(error?' warn':'')} role="status">
         {loading||matching?<LoaderCircle className="spin"/>:<Focus/>}{error||tip}
       </div>
     </section>
-    <Results reading={reading} camera={pixel?.camera}/>
+    <Results reading={reading} marks={marks}/>
   </>
 }
 
@@ -227,15 +254,16 @@ function CameraTile({frame,preview,camera,zoom,setZoom,pixel,loading,pick,failed
   </div>
 }
 
-function Results({reading,camera}:{reading?:Reading,camera?:CameraId}){
+function Results({reading,marks}:{reading?:Reading,marks:Pixel[]}){
+  const source=marks.length===1?cameraNames[marks[0].camera]:marks.length?`${marks.length} 个视角`:''
   const axes=['X','Y','Z']
   return <section className="panel point-results" aria-label="测量结果">
-    <h2><ScanLine/>测量结果<small className="push">{camera?cameraNames[camera]+' · ':''}mm</small></h2>
-    <h3>目标三维坐标 <small>base_link</small></h3>
+    <h2><ScanLine/>测量结果<small className="push">{source?source+' · ':''}mm</small></h2>
+    <h3>拍摄时目标坐标 <small>base_link</small></h3>
     <div className="point-coordinates">
       {axes.map((axis,i)=><div key={axis}><span>{axis}</span><strong>{reading?Math.round(reading.target[i]*1000):'—'}</strong></div>)}
     </div>
-    <h3>距夹爪原点 <small>直线距离</small></h3>
+    <h3>拍摄时距夹爪原点 <small>直线距离</small></h3>
     {(['left','right'] as const).map(side=>{
       const delta=reading?.target.map((v,i)=>(v-reading[side][i])*1000)
       return <div className={'point-distance '+side} key={side}>

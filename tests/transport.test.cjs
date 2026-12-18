@@ -340,13 +340,15 @@ function measureFixture(t) {
     streams.push(channel)
     cb(null,channel)
   }
-  const data={left:[.25,.15,.9],right:[.25,-.15,.9],jpeg:{head_left:'/9j/AAAA',head_right:'/9j/BBBB',wrist_left:'/9j/CCCC',wrist_right:'/9j/DDDD'},
-    joints:{torso:[0,0,0,0],left:Array(7).fill(.1),right:Array(7).fill(-.1)}}
+  const profile=cameraProfile()
+  const cameras=Object.fromEntries(Object.keys(profile.intrinsics).map(k=>[k,profile.head_extrinsics[k]?.T_torso4_camera??profile.wrist_handeye[k]?.T_gripper_camera]))
+  const data={capturedAt:1720000000100,skewMs:7.2,cameras,left:[.25,.15,.9],right:[.25,-.15,.9],jpeg:{head_left:'/9j/AAAA',head_right:'/9j/BBBB',wrist_left:'/9j/CCCC',wrist_right:'/9j/DDDD'},
+    joints:{gripLeft:30,gripRight:null,torso:[0,0,0,0],left:Array(7).fill(.1),right:Array(7).fill(-.1)}}
   t.after(()=>f.s.releaseSnapshot?.())
   return {...f,streams,data,requests:sent}
 }
 
-test('Read-only stereo uses a dedicated channel, one synchronized set, no motion commands and bounded pixels',async t=>{
+test('Read-only stereo uses a dedicated channel, one synchronized set and no remote click session',async t=>{
   const {s,status,streams,data,requests,sent}=measureFixture(t)
   status(10,false)
   const ready=s.snapshot(cameraProfile(),crypto.randomUUID())
@@ -356,21 +358,15 @@ test('Read-only stereo uses a dedicated channel, one synchronized set, no motion
   assert.deepEqual(shot.sizes.wrist_left,[320,240])
   assert.equal(shot.images.head_left,'data:image/jpeg;base64,'+data.jpeg.head_left)
   assert.equal(shot.images.wrist_right,'data:image/jpeg;base64,'+data.jpeg.wrist_right)
-  for (const args of [['stale','head_left',0,0],[shot.id,'bad',0,0],[shot.id,'__proto__',1,1],
-      [shot.id,'head_left',-1,0],[shot.id,'head_left',NaN,0],[shot.id,'wrist_right',0,240],
-      [shot.id,'wrist_left',320,0],[shot.id,'head_right',640,0]]) {
-    assert.ok((await s.measure(...args)).error)
-  }
-  const match=s.measure(shot.id,'head_right',315.5,205)
-  assert.ok((await s.measure(shot.id,'head_right',1,2)).error)
-  streams[0].reply({target:[.6,-.1,1]})
-  assert.deepEqual(await match,{target:[.6,-.1,1]})
-  const bad=s.measure(shot.id,'wrist_left',230,115)
-  streams[0].reply({error:'纹理不足'})
-  assert.deepEqual(await bad,{error:'纹理不足'})
-  assert.deepEqual(requests,[cameraProfile(),['head_right',315.5,205],['wrist_left',230,115]])
-  s.releaseSnapshot(shot.id)
-  assert.ok((await s.measure(shot.id,'head_right',3,4)).error)
+  assert.equal(shot.capturedAt,data.capturedAt)
+  assert.equal(shot.skewMs,7.2)
+  assert.deepEqual(shot.lenses.head_right.T_base_camera,data.cameras.head_right)
+  assert.deepEqual(shot.lenses.wrist_left.D,[0,0,0,0])
+  assert.equal(shot.joints.gripLeft,30)
+  assert.equal(shot.joints.gripRight,null)
+  assert.equal(streams[0].writableEnded,true)
+  assert.deepEqual(requests,[cameraProfile()])
+  assert.equal(s.measure,undefined)
   assert.deepEqual(sent,[])
 })
 
@@ -391,35 +387,33 @@ test('Snapshot channel is unavailable during control and invalidated before armi
   assert.deepEqual(sent,[{op:'arm'}])
 })
 
-test('Stale snapshot, malformed reply and timed out request cannot return a previous point',async t=>{
+test('Only a complete synchronized bundle can be measured locally after the remote channel ends',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const {s,status,streams,data}=measureFixture(t)
   status(10,false)
   clearTimeout(s.timer)
   const config=cameraProfile()
-  const old=s.snapshot(config,crypto.randomUUID())
-  streams[0].reply(data)
-  const shot=await old
-  const first=s.measure(shot.id,'head_right',300,230)
-  const second=s.snapshot(config,crypto.randomUUID())
-  streams[0].reply({target:[1,2,3]})
-  assert.ok((await first).error)
-  streams[1].reply(data)
-  const next=await second
-  assert.notEqual(next.id,shot.id)
-  s.releaseSnapshot(shot.id)
-  const point=s.measure(next.id,'head_left',25,35)
-  streams[1].reply({target:[null,2,3]})
-  assert.ok((await point).error)
+  for (const corrupt of [
+    d=>delete d.cameras.wrist_right, d=>{d.cameras.head_left[1][2]=NaN},
+    d=>{d.capturedAt=null}, d=>{d.skewMs=10.1}, d=>{d.skewMs=-1},
+    d=>{d.joints.left[3]=null},d=>{d.joints.gripLeft="3"}
+  ]) {
+    const bad=structuredClone(data)
+    corrupt(bad)
+    const pending=s.snapshot(config,crypto.randomUUID())
+    streams.at(-1).reply(bad)
+    assert.ok((await pending).error)
+  }
   const pending=s.snapshot(config,crypto.randomUUID())
   t.mock.timers.tick(30000)
   assert.ok((await pending).error)
-  const final=s.snapshot(config,crypto.randomUUID())
-  streams[3].reply(data)
-  const last=await final
+  const next=s.snapshot(config,crypto.randomUUID())
+  streams.at(-1).reply(data)
+  const last=await next
+  t.mock.timers.tick(900000)
   assert.ok(last.id)
-  t.mock.timers.tick(120001)
-  assert.ok((await s.measure(last.id,'wrist_right',200,100)).error)
+  assert.equal(last.lenses.head_left.image_size[0],640)
+  assert.deepEqual(last.right,data.right)
 })
 
 test('Closing the view before the first frame cancels that capture only',async t=>{
@@ -472,7 +466,7 @@ test('The grid returns only fresh independent previews, never a measurable snaps
   streams[0].emit('data','AA\n')
   now=1100
   assert.deepEqual(s.cameraGrid(true),{head_left:'data:image/jpeg;base64,/9j/AAAA'})
-  assert.ok(s.measure('preview','head_left',50,60).error)
+  assert.equal(s.measure,undefined)
   assert.equal(streams.length,4)
   assert.deepEqual(sent,[])
   s.cameraGrid(false)

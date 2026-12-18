@@ -17,7 +17,7 @@ if (process.versions.electron) {
 
 function fixture(status) {
   let accept, timer
-  const calls = [], picks = [], released = []
+  const calls = [], released = []
   const arm = side => Array.from({length:7}, (_,i) => side+'_arm_joint'+(i+1))
     .concat([side+'_gripper_finger_joint1',side+'_gripper_finger_joint2'])
   const names = [...arm('left'), ...arm('right'), ...[1,2,3,4].map(i=>'torso_joint'+i)]
@@ -47,20 +47,37 @@ function fixture(status) {
       const canvas=document.createElement('canvas')
       canvas.width=800;canvas.height=400
       const cameras=['head_left','head_right','wrist_left','wrist_right']
-      const images=Object.fromEntries(cameras.map(c=>[c,canvas.toDataURL('image/jpeg')]))
+      // A textured plane at 1.2 m. Right image disparity = 400 * .12 / 1.2.
+      const ctx=canvas.getContext('2d')
+      const texture=ctx.createImageData(800,400)
+      let seed=123
+      for(let i=0;i<texture.data.length;i+=4){
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0
+        texture.data.fill(seed>>>24,i,i+3)
+        texture.data[i+3]=255
+      }
+      const images={}, lenses={}
+      for(const [index,name] of cameras.entries()){
+        ctx.clearRect(0,0,800,400)
+        if(index<2)ctx.putImageData(texture,-40*index,0)
+        images[name]=canvas.toDataURL('image/jpeg',.92)
+        lenses[name]={model:index<2?'opencv_pinhole_rational_8d':'opencv_fisheye_equidistant_4d',
+          image_size:[800,400],K:[[400,0,400],[0,400,200],[0,0,1]],D:Array(index<2?8:4).fill(0),
+          T_base_camera:[[0,0,1,.05],[-1,0,0,.06-.12*index],[0,-1,0,.45],[0,0,0,1]]}
+      }
       const sizes=Object.fromEntries(cameras.map(c=>[c,[800,400]]))
-      const frame={id,images,sizes,
-        joints:{left:[...f.arm_left.pos],right:[...f.arm_right.pos],torso:[...status.torso]},
+      const frame={id,images,sizes,lenses,capturedAt:Date.now(),skewMs:6.1,
+        joints:{left:[...f.arm_left.pos],right:[...f.arm_right.pos],torso:[...status.torso],
+          gripLeft:40,gripRight:window.fixture.missingGrip?null:35},
         left:[.4,.3,1],right:[.3,-.1,.7]}
       if (window.fixture.delay) return new Promise(resolve=>{
         window.fixture.pending={id,finish:()=>resolve(frame)}
       })
       return frame
     },
-    measure:(id,camera,u,v)=>new Promise(resolve=>picks.push({id,camera,u,v,resolve})),
     releaseSnapshot:id=>released.push(id),
   }
-  window.fixture={calls,picks,released,status,pause(){clearInterval(timer)},start(){send();timer=setInterval(send,80)},
+  window.fixture={calls,released,status,pause(){clearInterval(timer)},start(){send();timer=setInterval(send,80)},
     end(){clearInterval(timer);accept({type:'closed',reason:''})}}
 }
 
@@ -75,6 +92,7 @@ async function main() {
     const errors=[]
     page.on('pageerror',e=>errors.push(e.message))
     page.setDefaultTimeout(6500)
+    await page.clock.install({time:new Date()})
     await page.addInitScript(fixture,require('../src/protocol.ts').simulated())
     await page.goto(require('node:url').pathToFileURL(path.resolve(__dirname,'../dist/index.html')).href)
     const click=name=>page.getByRole('button',{name,exact:true}).click()
@@ -109,6 +127,15 @@ async function main() {
     await click('清除选点')
     assert.equal(await marker.count(),0)
     assert.equal(await overlay.count(),0)
+    await click('多图选点')
+    for (const [i,name] of ['头部左目','头部右目','左腕','右腕'].entries()){
+      await camera(name).click()
+      assert.equal(await marker.count(),i+1)
+      if(i>0)await overlay.waitFor()
+    }
+    assert.ok(Math.abs((await values(result))[2]-840)<4)
+    await click('清除选点')
+    await click('单击匹配')
     await click('操控台')
     await click('使能模拟控制')
     await click('视觉测量')
@@ -119,48 +146,70 @@ async function main() {
     await camera('头部左目').waitFor()
     await click('退出模拟')
     assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[])
+    // No click IPC method exists. The worker must use the captured JPEGs,
+    // calibration and reference points even if the live robot has moved.
     await page.evaluate(()=>{window.fixture.delay=true;window.fixture.start()})
     await page.waitForFunction(()=>window.fixture.pending)
     await page.evaluate(()=>window.fixture.pause())
-    await page.waitForTimeout(480)
-    assert.deepEqual(await page.evaluate(()=>window.fixture.released),[],'do not throw away an in-flight capture on temporary feedback loss')
-    await page.evaluate(()=>window.fixture.pending.finish())
-    await page.waitForTimeout(100)
-    assert.equal(await tiles.count(),0,'unverified snapshots cannot be clicked before fresh feedback')
-    await page.evaluate(()=>{window.fixture.delay=false;window.fixture.pending=null;window.fixture.start()})
+    await page.clock.fastForward(1000)
+    assert.deepEqual(await page.evaluate(()=>window.fixture.released),[])
+    await page.evaluate(()=>{window.fixture.delay=false;window.fixture.pending.finish()})
     await camera('左腕').waitFor()
-    assert.equal(await page.evaluate(()=>window.fixture.calls.filter(k=>k==='snapshot').length),1)
-    await click('放大左腕')
-    const box=await camera('左腕').boundingBox()
+    await page.getByText('拍摄时姿态',{exact:true}).waitFor()
+    await click('放大头部左目')
+    const box=await camera('头部左目').boundingBox()
     const width=Math.min(box.width,2*box.height)
     const x=box.x+box.width/2, y=box.y+box.height/2
     if(box.height>width/2+5)await page.mouse.click(x,box.y+1)
     else await page.mouse.click(box.x+1,y)
-    assert.equal(await page.evaluate(()=>window.fixture.picks.length),0,'ignore letterboxing')
+    assert.equal(await marker.count(),0,'ignore letterboxing')
     await page.mouse.click(x+width/4,y-width/8)
-    await page.waitForFunction(()=>window.fixture.picks.length===1)
-    const pixel=await page.evaluate(()=>{
-      const q=window.fixture.picks[0]
-      q.resolve({target:[.7,-.1,1]})
-      return [q.camera,q.u,q.v]
-    })
-    assert.ok(pixel[0]==='wrist_left'&&Math.abs(pixel[1]-600)<3&&Math.abs(pixel[2]-100)<3)
-    await marker.waitFor()
-    await page.waitForFunction(()=>document.querySelector('.point-coordinates strong')?.textContent==='700')
-    assert.deepEqual(await values(result),[700,-100,1000])
-    assert.deepEqual(await values(distances),[500,500])
+    await overlay.waitFor()
+    const xyz=await values(result)
+    assert.ok(xyz.every((v,i)=>Math.abs(v-[1250,-540,750][i])<12),JSON.stringify(xyz))
+    const oldDistances=await values(distances)
+    assert.ok(Math.abs(oldDistances[0]-Math.hypot(850,840,250))<14)
     await click('恢复四宫格')
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.feedback.arm_left.pos[0]+=.1
+      f.status.data.feedback.chassis.vx=.02
+      f.start()
+    })
+    await page.clock.fastForward(500)
+    await page.evaluate(()=>window.fixture.pause())
+    await page.clock.fastForward(3600000)
+    assert.deepEqual(await values(distances),oldDistances)
+    await overlay.waitFor()
     await camera('头部右目').click()
-    await page.evaluate(()=>window.fixture.picks[1].resolve({error:'无法可靠匹配'}))
-    await page.getByText('无法可靠匹配',{exact:true}).waitFor()
+    await page.waitForFunction(()=>Math.abs(Number(document.querySelector('.point-coordinates strong').textContent)-1250)<8)
+    await overlay.waitFor()
+    assert.ok(Math.abs((await values(result))[1]+60)<8)
+    await click('操控台')
+    await click('视觉测量')
+    await camera('头部左目').waitFor()
+    assert.equal(await page.evaluate(()=>window.fixture.calls.filter(c=>c==='snapshot').length),1)
+    await click('多图选点')
+    const hit=async(name,u,v)=>{
+      const b=await camera(name).boundingBox()
+      const w=Math.min(b.width,b.height*2)
+      await page.mouse.click(b.x+b.width/2+w*(u-400)/800,b.y+b.height/2+w*(v-200)/800)
+    }
+    await hit('头部左目',420,200)
+    await hit('头部右目',380,310)
+    await page.waitForFunction(()=>!!document.querySelector('.vision-hint.warn'))
+    assert.equal(await marker.count(),2)
     assert.equal(await overlay.count(),0)
-    assert.equal(await marker.count(),0)
-    await camera('右腕').click()
-    await page.evaluate(()=>window.fixture.status.data.feedback.arm_left.pos[0]+=.1)
-    await page.waitForFunction(()=>window.fixture.released.length===1)
-    await page.evaluate(()=>window.fixture.picks[2].resolve({target:[.1,.2,.3]}))
-    assert.equal(await marker.count(),0)
-    await page.evaluate(()=>window.fixture.delay=true)
+    await hit('头部右目',380,200)
+    await overlay.waitFor()
+    assert.equal(await marker.count(),2)
+    assert.ok(Math.abs((await values(result))[0]-1250)<90)
+    await page.evaluate(()=>{window.fixture.status.data.feedback.chassis.vx=0;window.fixture.error='腕部画面未同步';window.fixture.start()})
+    await click('重新采集')
+    await page.getByText(/腕部画面未同步/).waitFor()
+    assert.equal(await tiles.count(),4)
+    assert.equal(await marker.count(),2,'failed refresh must preserve prior marks')
+    await page.evaluate(()=>{window.fixture.error=null;window.fixture.pending=null;window.fixture.delay=true})
     await click('重新采集')
     await page.waitForFunction(()=>window.fixture.pending)
     await click('操控台')
@@ -168,37 +217,32 @@ async function main() {
     await page.evaluate(()=>{window.fixture.delay=false;window.fixture.pending.finish()})
     await click('视觉测量')
     await camera('右腕').waitFor()
-    await page.evaluate(()=>window.fixture.pause())
-    await page.waitForFunction(()=>window.fixture.released.length===3)
-    const preview=page.getByRole('img',{name:'头部左目预览'})
-    await preview.waitFor()
-    assert.equal(await tiles.count(),4)
-    assert.ok(await page.getByRole('button',{name:'重新采集'}).isDisabled(),'stale feedback prevents a new snapshot')
-    await page.evaluate(()=>{window.fixture.error='腕部画面未同步';window.fixture.start()})
+    assert.equal(await marker.count(),2)
     await click('重新采集')
-    await page.getByText('腕部画面未同步',{exact:true}).waitFor()
-    await preview.waitFor()
-    const attempts=await page.evaluate(()=>window.fixture.picks.length)
-    await preview.click()
-    assert.equal(await marker.count(),0,'preview images are never measurable')
-    assert.equal(await page.evaluate(()=>window.fixture.picks.length),attempts)
-    // A reply can beat a feedback expiry by only a few ms. The image
-    // must wait for a newer status before becoming eligible for picking.
-    await page.evaluate(()=>{window.fixture.error=null;window.fixture.pending=null;window.fixture.delay=true})
-    await click('重新采集')
-    await page.waitForFunction(()=>window.fixture.pending)
-    await page.evaluate(()=>{window.fixture.pause();window.fixture.pending.finish()})
-    await page.waitForTimeout(100)
-    assert.equal(await camera('头部右目').count(),0,'feedback predating the reply cannot validate the new image')
-    await page.evaluate(()=>window.fixture.start())
-    await camera('头部右目').waitFor()
-    assert.equal(await preview.count(),0)
+    await page.waitForFunction(()=>document.querySelectorAll('.point-marker').length===0)
+    await camera('左腕').waitFor()
     await page.evaluate(()=>window.fixture.end())
-    await page.waitForFunction(()=>window.fixture.released.length===5)
     assert.equal(await tiles.count(),0)
+    // First capture failure still gives independent, non-measurable previews.
+    await page.evaluate(()=>{window.fixture.error='四路取帧超时';window.fixture.start()})
+    await page.getByRole('img',{name:'头部左目预览'}).click()
+    assert.equal(await marker.count(),0)
+    assert.equal(await overlay.count(),0)
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.error=null;f.missingGrip=true
+      delete f.status.data.feedback.gripper_right
+      delete f.status.data.ros.feedback_age_s.gripper_right
+    })
+    await page.waitForTimeout(210)
+    assert.ok(await page.getByRole('button',{name:'重新采集'}).isEnabled(),'a missing jaw opening does not change arm or camera origins')
+    await click('重新采集')
+    await camera('左腕').waitFor()
+    await page.getByText('缺少开度的指爪已隐藏').waitFor()
+    await page.evaluate(()=>window.fixture.end())
     assert.ok(await page.evaluate(()=>window.fixture.calls.every(c=>typeof c==='string')),'measurement does not issue commands')
     assert.deepEqual(errors,[])
-    console.log('PASS · four views, XYZ, both distances, 3D overlay, zoom, cancellation and stale results')
+    console.log('PASS · four views, XYZ, both distances, 3D overlay, local worker, manual rays, persistence and cancellation')
   } finally {
     await app.close()
     fs.rmSync(profile,{recursive:true,force:true})

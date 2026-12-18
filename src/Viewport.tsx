@@ -5,7 +5,7 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {createRobot} from './robot'
 import {interpolate, loadRobot, measuredPose, samePose, type LiveRobot, type Pose} from './urdf'
-import {cameraNames, fmt, type Status,type Reading,type XYZ} from './protocol'
+import {cameraNames, fmt, type Status,type Reading,type Snapshot,type XYZ} from './protocol'
 
 function disposeMeshes(group:THREE.Object3D) {
   const materials=new Set<THREE.Material>()
@@ -175,6 +175,33 @@ function sceneSetup(el: HTMLDivElement) {
       exact.group.visible=false
       scene.add(exact.group)
     },
+    showCapture(joints:Snapshot['joints']) {
+      if(!exact)return
+      freeze()
+      // Keep the last live pose separate. Do not blend across the time gap
+      // or substitute the current finger opening for an unknown one.
+      const model=exact
+      const hidden:THREE.Object3D[]=[]
+      for(const side of ['left','right'] as const){
+        if(joints[side==='left'?'gripLeft':'gripRight']!=null)continue
+        for(const n of [1,2]){
+          const pivot=model.group.getObjectByName(side+'_gripper_finger_joint'+n)
+          if(pivot?.visible){pivot.visible=false;hidden.push(pivot)}
+        }
+      }
+      robot.visible=false
+      model.group.visible=true
+      model.update({...joints,gripLeft:joints.gripLeft??0,gripRight:joints.gripRight??0})
+      render()
+      return ()=>{
+        if(exact!==model)return
+        hidden.forEach(pivot=>{pivot.visible=true})
+        robot.visible=!displayed
+        model.group.visible=!!displayed
+        if(displayed)model.update(displayed)
+        render()
+      }
+    },
     update(target:Pose,expires:number) {
       if(!exact)return
       validUntil=expires
@@ -244,7 +271,10 @@ function CameraView({online}:{online:boolean}){
   </div>
 }
 
-export function Viewport({status,online,visible,pending,report,onBusy,vision,reading}:{vision:boolean,reading?:Reading,status:Status|null,online:boolean,pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void}){
+export function Viewport({status,online,visible,pending,report,onBusy,vision,reading,snapshot}:{
+  vision:boolean,reading?:Reading,snapshot?:Snapshot,status:Status|null,online:boolean,
+  pending:boolean,visible:boolean,report:(text:string)=>void,onBusy:(b:boolean)=>void
+}){
   const [view,setView]=useState<'model'|'camera'>('model')
   const [wide,setWide]=useState(false)
   const overlay=useRef<SVGSVGElement>(null)
@@ -260,6 +290,9 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
   // retrigger a failed model download or hide a stop diagnosis.
   const canLoad=connected&&!failed
   const sample=useMemo(()=>connected?measuredPose(status,performance.now()):null,[connected,status])
+  const active=connected&&model==='ready'
+  const captured=active&&vision?snapshot?.joints:undefined
+  const live=captured?null:sample
 
   // The scene and orbit camera live across tab/view switches. Neither a camera
   // switch nor a new status should start a second SDK download.
@@ -310,21 +343,21 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
   },[canLoad,attempt,onBusy,report])
   useLayoutEffect(()=>{
     const scene=studio.current
-    if(!connected||model!=='ready'||!scene)return
+    if(!active||!scene)return
+    if(captured)return scene.showCapture(captured)
     const expire=()=>setSync(scene.freeze()?'frozen':'waiting')
-    if(!sample||sample.expires<=performance.now()){expire();return}
-    scene.update(sample.pose,sample.expires)
+    if(!live||live.expires<=performance.now()){expire();return}
+    scene.update(live.pose,live.expires)
     setSync('live')
-    const timer=window.setTimeout(expire,Math.max(0,sample.expires-performance.now()))
+    const timer=window.setTimeout(expire,Math.max(0,live.expires-performance.now()))
     return ()=>clearTimeout(timer)
-  },[sample,model,connected])
+  },[live,active,captured])
   useEffect(()=>{
     const exit=(e:KeyboardEvent)=>{if(e.key==='Escape') setWide(false)}
     window.addEventListener('keydown',exit)
     return ()=>window.removeEventListener('keydown',exit)
   },[])
-  const active=connected&&model==='ready'
-  const showPoint=vision && !!reading && (!connected || (active && sync==='live'))
+  const showPoint=vision && !!reading && !!(captured||status?.data.dry_run)
   useLayoutEffect(()=>{
     studio.current?.measure(showPoint?reading:undefined,overlay.current)
   },[reading,showPoint])
@@ -344,11 +377,13 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
         <circle r={5} className="left"/><circle r={5} className="right"/><circle r={7}/>
       </svg>}
       <div className="scene-tag" role="status">
-        <span className={'badge '+(active?(sync==='live'?'green':'amber'):'')}>
+        {captured?<><span className="badge"><Camera/>拍摄时姿态</span>
+          {(captured.gripLeft==null||captured.gripRight==null)&&<span className="badge amber">缺少开度的指爪已隐藏</span>}
+        </>:<span className={'badge '+(active?(sync==='live'?'green':'amber'):'')}>
           {model==='loading'?<LoaderCircle className="spin"/>:active?<Radio/>:<Orbit/>}
           {model==='loading'?'正在加载实时模型':!active?'外观示意':sync==='live'?'关节同步':
             sync==='frozen'?'姿态已冻结':'外观示意 · 等待关节反馈'}
-        </span>
+        </span>}
         {connected&&model==='error'&&<button disabled={status.enabled||pending||status.data.state.mode!=='disarmed'} onClick={()=>retry(i=>i+1)}>重试加载模型</button>}
       </div>
       {failed&&<div className="camera-empty">无法显示 3D，请检查 WebGL 支持</div>}

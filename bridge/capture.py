@@ -16,8 +16,11 @@ _CAPTURE_TOPICS = {
     "right": "/hdas/feedback_arm_right",
     "torso": "/hdas/feedback_torso",
     "chassis": "/motion_control/chassis_speed",
+    "gripLeft": "/hdas/feedback_gripper_left",
+    "gripRight": "/hdas/feedback_gripper_right",
 }
 _VIEW_NAMES = ("head_left", "head_right", "wrist_left", "wrist_right")
+_OPENINGS = ("gripLeft", "gripRight")
 _CAPTURE_AGE = 250_000_000  # ns, including decoder latency
 _CAPTURE_SKEW = 10_000_000
 
@@ -141,7 +144,11 @@ class _CaptureWindow:
                 if result:
                     history.append(result)
             return
-        if key == "chassis":
+        if key in _OPENINGS:
+            # HDAS reports the total opening of the jaws in millimetres.
+            values = list(message.position)
+            valid = len(values) == 1 and 0 <= values[0] <= 100
+        elif key == "chassis":
             v = message.twist
             values = [v.linear.x, v.linear.y, v.angular.z]
             valid = all(abs(x) < .01 for x in values)
@@ -180,6 +187,15 @@ class _CaptureWindow:
                 if any(max(axis)-min(axis) > .0015 for axis in zip(*(v for _, v in samples))):
                     return None
                 pose[key] = pos
+        # Finger travel only affects rendering. The wrist mount and gripper
+        # origin are fixed on the gripper link, independent of the jaw opening.
+        for key in _OPENINGS:
+            samples = self.history[key]
+            pose[key] = None
+            if samples:
+                stamp, opening = min(samples, key=lambda item: abs(item[0]-middle))
+                if abs(stamp-middle) <= _CAPTURE_SKEW:
+                    pose[key] = opening[0]
         return pose
 
     def views(self, now):
@@ -208,7 +224,10 @@ class _CaptureWindow:
                 self.saw_sync = True
                 pose = self._pose(start, end)
                 if pose:
-                    return {k: _as_bgr(frame, self.sizes[k]) for k, frame in matched.items()}, pose
+                    images = {k: _as_bgr(frame, self.sizes[k]) for k, frame in matched.items()}
+                    # Compute the exposure time from matched source stamps,
+                    # independent of decoder, rendering and transfer latency.
+                    return images, pose, (start+end)//2_000_000, (end-start)/1_000_000
         return None
 
     def timeout_reason(self):
@@ -230,14 +249,18 @@ def _wait_for_capture(node, window, spin_once, cancelled=None):
         spin_once(node, timeout_sec=.02)
         result = window.views(time.time_ns())
         if result:
-            if any(node.count_publishers(topic) != 1 for topic in _CAPTURE_TOPICS.values()):
-                raise ValueError("测量数据来源不唯一，请检查 ROS 话题")
+            for key, topic in _CAPTURE_TOPICS.items():
+                if node.count_publishers(topic) != 1:
+                    if key in _OPENINGS:
+                        result[1][key] = None
+                    else:
+                        raise ValueError("测量数据来源不唯一，请检查 ROS 话题")
             return result
     raise ValueError(window.timeout_reason())
 
 
 def capture_views(sizes, cancelled=None):
-    """Stop all subscriptions before returning the still images and joint angles."""
+    """Return images, pose, source midpoint (ms) and span (ms) after unsubscribing."""
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.signals import SignalHandlerOptions

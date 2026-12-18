@@ -5,7 +5,7 @@ import {Vision} from './Vision'
 import {Viewport} from './Viewport'
 import {Controls,bindings,type Tool} from './Controls'
 import {ConnectDialog,Device,Diagnostics,Logs} from './Panels'
-import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Reading,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
+import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Reading,type Snapshot,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
 import {version} from '../package.json'
 import './style.css'
 import './motion.css'
@@ -16,6 +16,7 @@ function App(){
   const [page,setPage]=useState(0)
   const vision=page===1
   const [reading,setReading]=useState<Reading>()
+  const [snapshot,setSnapshot]=useState<Snapshot>()
   const [dialog,setDialog]=useState<'login'|null>(null)
   const [link,setLink]=useState<'offline'|'connecting'|'online'|'demo'>('offline')
   const [host,setHost]=useState('')
@@ -69,6 +70,10 @@ function App(){
     if(status&&!demo.current&&status.stamp<=(latest.current?.stamp??-1))return
     latest.current=status
     const nowEnabled=!!status?.enabled
+    if(!status||nowEnabled){
+      setSnapshot(undefined)
+      setReading(undefined)
+    }
     if(!status){
       // Drop local input without issuing a command on disconnect.
       cancelInput()
@@ -252,11 +257,11 @@ function App(){
     {practice&&<div className="demo-banner">模拟练习 · 仅演示操作与数值变化，不连接真机</div>}
     <main>
       <div hidden={page!==0&&!vision} className={'workspace'+(vision?' vision-mode':'')}>
-        {vision&&<Vision key={'vision-'+link} status={s} received={received} pending={pending} loadingModel={loading}
+        {(vision||snapshot)&&<Vision visible={vision} frame={snapshot} setFrame={setSnapshot} key={'vision-'+link} status={s} received={received} pending={pending} loadingModel={loading}
           simulate={link==='offline'?startDemo:undefined} onReading={setReading}/>}
         <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(2)}
           group={group} selectGroup={setGroup} showJoints={showJoints} onShowJoints={setShowJoints}/>
-        <Viewport vision={vision} reading={reading} status={s} online={online} pending={pending} visible={page===0} report={report} onBusy={setLoading}/>
+        <Viewport vision={vision} reading={reading} snapshot={snapshot} status={s} online={online} pending={pending} visible={page===0} report={report} onBusy={setLoading}/>
         <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable}
           busy={motionBusy(s)} side={side} onSide={selectSide} distance={distance} onDistance={setDistance}
           onSpeed={v=>{rate.current=v;setSpeed(v)}} onPress={press} onRelease={release} onEnable={enable}

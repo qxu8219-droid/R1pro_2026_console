@@ -19,18 +19,18 @@ function start(t){
   return {shot,ready,send}
 }
 
-test('Large four-view line and its following reply are framed independently',async t=>{
+test('Large four-view line closes its channel as soon as the bundle is complete',async t=>{
   const {shot,ready,send}=start(t)
   const jpeg=Object.fromEntries(cameras.map((name,i)=>[name,'/9j/'+String(i).repeat(2*1024*1024-4)]))
   const zeros=n=>Array(n).fill(0)
-  send(JSON.stringify({jpeg,left:zeros(3),right:zeros(3),joints:{left:zeros(7),right:zeros(7),torso:zeros(4)}}))
+  const poses=Object.fromEntries(cameras.map(c=>[c,[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]]))
+  send(JSON.stringify({jpeg,cameras:poses,capturedAt:1720000000100,skewMs:4,left:zeros(3),right:zeros(3),joints:{gripLeft:0,gripRight:null,left:zeros(7),right:zeros(7),torso:zeros(4)}}))
   send('\n')
   const result=await ready
   for(const key of cameras)assert.equal(result.images[key],'data:image/jpeg;base64,'+jpeg[key])
-  const click=shot.click('wrist_right',200,100)
-  send('{"target":[0.4,')
-  send('0.1,0.85]}\n')
-  assert.deepEqual((await click).target,[.4,.1,.85])
+  assert.ok(shot.closed)
+  assert.equal(result.skewMs,4)
+  assert.deepEqual(result.lenses.wrist_left.T_base_camera,poses.wrist_left)
 })
 
 test('An oversized fragmented reply is rejected with its cause, not a stale-frame error',async t=>{

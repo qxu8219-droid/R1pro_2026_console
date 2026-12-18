@@ -56,7 +56,9 @@ class CaptureTests(unittest.TestCase):
         return buf
 
     def test_four_views_and_pose_at_exposure_not_at_poll_time(self):
-        views, joints = self.window().views(NOW)
+        views, joints, captured_at, skew_ms = self.window().views(NOW)
+        self.assertEqual(captured_at, 7920)
+        self.assertEqual(skew_ms, 10)
         self.assertEqual(set(views), set(SIZES))
         for image in views.values():
             self.assertEqual(image.shape, (48, 64, 3))
@@ -64,7 +66,42 @@ class CaptureTests(unittest.TestCase):
         self.assertGreater(views['head_left'][0, 0, 2], 165)
         for key, value in [('head_right', 44), ('wrist_left', 66), ('wrist_right', 88)]:
             self.assertAlmostEqual(views[key].mean(), value)
-        self.assertEqual(joints, dict(left=[.3]*7, right=[-.2]*7, torso=[-.2]*4))
+        self.assertEqual(joints, dict(left=[.3]*7, right=[-.2]*7, torso=[-.2]*4,
+                                      gripLeft=None, gripRight=None))
+
+    def test_optional_grips_use_closest_measurements_at_exposure(self):
+        buf = self.window()
+        for t, opening in [(-85, 20.), (-81, 25.), (-64, 42.)]:
+            buf.receive('gripLeft', message(t, position=[opening]), NOW)
+        buf.receive('gripRight', message(-50, position=[55.]), NOW)
+        _, joints, _, _ = buf.views(NOW)
+        self.assertEqual(joints['gripLeft'], 25.)
+        self.assertIsNone(joints['gripRight'])
+
+    def test_unsafe_or_missing_grip_samples_never_block_arm_geometry(self):
+        for invalid in [[], [1., 2.], [float('nan')], [-.3], [104.]]:
+            with self.subTest(position=invalid):
+                buf = self.window()
+                buf.receive('gripLeft', message(-80, position=invalid), NOW)
+                buf.receive('gripRight', message(-80, position=[34.]), NOW)
+                with patch.object(capture.time, 'time_ns', return_value=NOW):
+                    for unavailable in (0, 2):
+                        node = Msg(count_publishers=lambda name: unavailable if 'gripper' in name else 1)
+                        _, joints, _, _ = capture._wait_for_capture(node, buf, lambda *a, **kw: None)
+                        self.assertIsNone(joints['gripLeft'])
+                        self.assertIsNone(joints['gripRight'])
+                self.assertEqual(buf.views(NOW)[1]['gripRight'], 34.)
+                self.assertIsNone(buf.views(NOW)[1]['gripLeft'])
+
+    def test_submillisecond_skew_is_not_rounded_at_the_capture_gate(self):
+        def with_offset(ns):
+            buf = self.window(omitted='wrist_right')
+            frame = jpeg(-75, 88)
+            frame.header.stamp.nanosec += ns
+            buf.receive('wrist_right', frame, NOW)
+            return buf.views(NOW)
+        self.assertEqual(with_offset(-250_000)[2:], (7919, 9.75))
+        self.assertIsNone(with_offset(1))
 
     def test_missing_camera_total_skew_or_stale_capture_is_rejected(self):
         self.assertIsNone(self.window(skew=8).views(NOW))  # 8 ms from left, 11 ms from wrist
@@ -78,8 +115,10 @@ class CaptureTests(unittest.TestCase):
         for key in ('head_left', 'head_right', 'wrist_left'):
             buf.receive(key, jpeg(-49, 165), NOW)
         self.assertAlmostEqual(buf.views(NOW)[0]['head_right'].mean(), 44)
+        self.assertEqual(buf.views(NOW)[2:], (7920, 10))
         buf.receive('wrist_right', jpeg(-45, 203), NOW)
         self.assertAlmostEqual(buf.views(NOW)[0]['head_right'].mean(), 165)
+        self.assertEqual(buf.views(NOW)[2:], (7953, 4))
 
     def test_replay_missing_or_future_stamp_invalidates_cached_image(self):
         for t in (-82, -83, 30, -8000):
