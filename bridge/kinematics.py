@@ -194,7 +194,7 @@ def _ik_spline(knots):
 
 
 class CartesianPath:
-    """One global cubic or a refined spline, both driven by one time law."""
+    """A C2 joint spline driven by one time law for the entire move."""
     def __init__(self, knots, reference, limits):
         if len(knots) < 4 or any(len(row) != 7 or not all(map(math.isfinite, row))
                                  for row in (*knots, reference)):
@@ -204,16 +204,7 @@ class CartesianPath:
         self.bias = [r-q for r, q in zip(reference, self.start)]
         if max(map(abs, self.bias)) > math.radians(.3):
             raise IKPlanRejected("保持目标与关节实测差超过 0.3°，请检查负载与运控")
-        if len(knots) == 4:
-            # Keep the existing interpolant for all successful first fits.
-            controls = [self.start, [], [], self.target]
-            for q0, q1, q2, q3 in zip(*knots):
-                x, y = 27*q1-8*q0-q3, 27*q2-q0-8*q3
-                controls[1].append((2*x-y)/18)
-                controls[2].append((2*y-x)/18)
-            self.segments = [controls]
-        else:
-            self.segments = _ik_spline(knots)
+        self.segments = _ik_spline(knots)
         # A Bezier curve and each derivative stay in their control hull.
         # Check the full interval for both the measured and command domains.
         for segment in self.segments:
@@ -313,18 +304,8 @@ class ArmKinematics:
     def plan(self, side, current, axis, mm, torso, reference, limits):
         """All IK and path validation share the original planning deadline."""
         started = time.monotonic()
-        # Only a finite geometric fit error on a long move can trigger one
-        # refinement. Limit, feedback and solver failures propagate immediately.
-        for count in (3, 6):
-            knots = self._waypoints(side, current, axis, mm, torso, started, count)
-            path = CartesianPath(knots, reference, limits)
-            if self._fits_path(path, side, axis, mm, torso, started):
-                return path
-            if abs(mm) <= 20:
-                break
-        raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
-
-    def _fits_path(self, path, side, axis, mm, torso, started):
+        knots = self._waypoints(side, current, axis, mm, torso, started)
+        path = CartesianPath(knots, reference, limits)
         chain = self._chains[side]
         rotation = self._chains["torso"].rotation(torso)
         delta = rotation["xyz".index(axis)] * (mm / 1000.)
@@ -350,11 +331,11 @@ class ArmKinematics:
                 if not math.isfinite(error) or not np.isfinite(r).all():
                     raise ValueError("末端路径计算数值异常")
                 if error > (.00005 if actual else .0004) or np.max(abs(r-r0)) > (.0002 if actual else .005):
-                    return False
+                    raise IKPlanRejected("末端路径或朝向偏差过大，请减小步长")
         _ik_check_time(started)
-        return True
+        return path
 
-    def _waypoints(self, side, current, axis, mm, torso, started, count=3):
+    def _waypoints(self, side, current, axis, mm, torso, started):
         if self.reason:
             raise ValueError(self.reason)
         if (type(side) is not str or side not in ("left", "right")
@@ -372,6 +353,9 @@ class ArmKinematics:
         q = start.copy()
         error = np.empty(6)
         points = [start.tolist()]
+        # Short moves need four samples for the endpoint tangents. Use twice
+        # the interval count for longer paths to reduce interpolation error.
+        count = 3 if abs(mm) <= 20 else 6
         for segment in range(1, count+1):
             for iteration in range(8):
                 _ik_check_time(started)

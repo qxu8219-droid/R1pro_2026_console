@@ -207,13 +207,13 @@ class SolveTests(unittest.TestCase):
             peak = np.max(abs(np.diff(samples, n=order, axis=0))) / (duration/1000)**order
             self.assertLessEqual(peak, bound)
 
-    def test_refinement_rejects_a_shifted_path_outside_command_tolerance(self):
+    def test_long_path_rejects_a_shift_outside_command_tolerance(self):
         reference = START.copy()
         reference[3] += .0045  # Starts within 3 mm, but reaches over 0.4 mm of path error.
         with self.assertRaisesRegex(IKPlanRejected, "路径或朝向"):
             self.solver.plan("left", START, "z", -100, [0.]*4, reference, self.solver.limits["left"])
 
-    def test_refined_control_hull_checks_bias_between_safe_knots(self):
+    def test_spline_control_hull_checks_bias_between_safe_knots(self):
         # All knots are <= 0.2 rad. An interior control reaches ~0.252 rad,
         # inside the 0.5 degree margin only before adding the holding bias.
         knots = [[x] + [0.]*6 for x in (0., 0., .2, .2, 0., 0., 0.)]
@@ -222,18 +222,34 @@ class SolveTests(unittest.TestCase):
         with self.assertRaisesRegex(IKPlanRejected, "限位"):
             CartesianPath(knots, [.003] + [0.]*6, limits)
 
-    def test_refinement_cannot_restart_the_planning_deadline(self):
+    def test_long_move_solves_once_and_shares_its_deadline_with_validation(self):
         solve = self.solver._waypoints
-        with patch("bridge.kinematics.time.monotonic", return_value=0.) as clock:
-            def delayed(*args, **kwargs):
-                points = solve(*args, **kwargs)
-                clock.return_value += .055
-                return points
-            with patch.object(self.solver, "_waypoints", side_effect=delayed):
-                with self.assertRaisesRegex(IKPlanRejected, r"超时.*110\.00 ms"):
-                    self.solver.plan("left", START, "z", -100, [0.]*4, START, self.solver.limits["left"])
+        command = CartesianPath.command
+        for validation_delay in (.040, .055):
+            with self.subTest(validation_delay=validation_delay), \
+                    patch("bridge.kinematics.time.monotonic", return_value=0.) as clock:
+                def delayed_solve(*args, **kwargs):
+                    points = solve(*args, **kwargs)
+                    clock.return_value += .055
+                    return points
 
-    def test_nonfinite_start_rotation_does_not_trigger_another_fit(self):
+                def delayed_command(path, s):
+                    if s == 1:
+                        clock.return_value += validation_delay
+                    return command(path, s)
+
+                with patch.object(self.solver, "_waypoints", side_effect=delayed_solve) as planning, \
+                        patch.object(CartesianPath, "command", delayed_command):
+                    args = ("left", START, "z", -100, [0.]*4, START, self.solver.limits["left"])
+                    if validation_delay == .040:
+                        path = self.solver.plan(*args)
+                        self.assertEqual(path.command(0), START)
+                    else:
+                        with self.assertRaisesRegex(IKPlanRejected, r"超时.*110\.00 ms"):
+                            self.solver.plan(*args)
+                    self.assertEqual(planning.call_count, 1)
+
+    def test_nonfinite_start_rotation_invalidates_the_path(self):
         chain = self.solver._chains["left"]
         forward_fk = chain.forward
         def faulty(q):
