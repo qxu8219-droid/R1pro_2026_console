@@ -97,23 +97,25 @@ class PauseBrakeTests(unittest.TestCase):
                     monitor.check_parked(self.frame(stamp), 1.+now)
             self.assertFalse(monitor.parked)
 
-    def test_initial_motion_must_subside_or_trip_protective_stop(self):
+    def test_initial_motion_waits_for_rest_without_tripping(self):
         for axis in range(3):
             v = [0., 0., 0.]
             v[axis] = -.01
             monitor = PauseBrake(self.frame(0., *v), 1.)
-            for i in range(1,8):
+            for i in range(1, 61):
                 self.assertFalse(monitor.check_parked(self.frame(i*.02, *v), 1.+i*.02))
-            with self.assertRaisesRegex(ValueError, "停稳"):
-                monitor.check_parked(self.frame(.16, *v), 1.16)
+            self.assertFalse(monitor.parked)
+            for i in range(61, 76):
+                confirmed = monitor.check_parked(self.frame(i*.02), 1.+i*.02)
+            self.assertTrue(confirmed)
+            self.assertTrue(monitor.parked)
 
-    def test_unconfirmed_creep_hits_absolute_deadline(self):
+    def test_unconfirmed_creep_never_counts_as_rest_or_trips(self):
         monitor = PauseBrake(self.frame(0., vx=.0045), 1.)
-        for i in range(1, 30):
+        for i in range(1, 60):
             t = i*.02
             self.assertFalse(monitor.check_parked(self.frame(t, vx=.0045), 1.+t))
-        with self.assertRaisesRegex(ValueError, "停稳"):
-            monitor.check_parked(self.frame(.6, vx=.0045), 1.6)
+        self.assertFalse(monitor.parked)
 
     def test_parked_monitor_remains_live_and_rejects_resumed_motion(self):
         for velocity in ((.005, 0., 0.), (0., -.006, 0.), (0., 0., .007)):
@@ -268,6 +270,25 @@ class DistanceTests(unittest.TestCase):
             step.update(sample(vx=.03, stamp=frame, age=.06), 1. + received + .06)
         self.assertAlmostEqual(step.traveled_mm, 59., delta=.3)
 
+    def test_coasting_after_brake_waits_for_rest_without_raising(self):
+        step = DistanceStep("forward", 50, .06, sample(), 1.)
+        for i in range(1, 100):
+            step.update(sample(vx=.06), 1.+i*.02)
+            if step.warning:
+                break
+        self.assertIn("范围", step.warning)
+        for j in range(i, i+60):
+            self.assertEqual(step.update(sample(vx=.06), 1.+j*.02), (0., 0., 0.))
+        self.assertTrue(step.stopping)
+        self.assertFalse(step.done)
+        for j in range(i+60, i+90):
+            command = step.update(sample(), 1.+j*.02)
+            if step.done:
+                break
+        self.assertEqual(command, (0., 0., 0.))
+        self.assertTrue(step.done)
+        self.assertLess(step.progress, 1.)
+
     def test_faults_stop_instead_of_reversing(self):
         for velocity in [(-.04,0,0),(0,.05,0),(0,0,.14),(.4,0,0),(float('nan'),0,0)]:
             s=DistanceStep('forward',50,.06,sample(),1.)
@@ -275,9 +296,12 @@ class DistanceTests(unittest.TestCase):
                 for i in range(1,15):
                     s.update(sample(*velocity),1+i*.02)
         s=DistanceStep('forward',10,.06,sample(),1.)
-        with self.assertRaisesRegex(ValueError,'超'):
-            for i in range(1,25):
-                s.update(sample(vx=.05),1+i*.02)
+        for i in range(1,25):
+            command=s.update(sample(vx=.05),1+i*.02)
+            if s.warning:
+                self.assertEqual(command,(0.,0.,0.))
+        self.assertIn('超',s.warning)
+        self.assertFalse(s.done)
         s=DistanceStep('forward',100,.06,sample(),1.)
         with self.assertRaises(ValueError):
             s.update(sample(vx=.03),1.15)

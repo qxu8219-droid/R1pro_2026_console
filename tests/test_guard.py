@@ -412,6 +412,76 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.b.opened)
         self.assertEqual(self.out[-1]["level"],"error")
 
+    def test_pause_while_chassis_is_coasting_keeps_brake_and_control(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.b.fb["chassis"]["vx"] = .06
+        self.command("pause")
+        self.assert_paused()
+        first = len(self.b.sent)
+        for i in range(40):
+            self.b.advance(.021)
+            self.command("park_ack")
+            if i%5 == 0:
+                self.command("pulse", dir="stop",speed=.03)
+        self.assert_paused()
+        self.assertTrue(all(m in (("drive",0.,0.,0.),("brake",True)) for m in self.b.sent[first:]))
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(20):
+            self.b.advance(.021)
+            self.command("park_ack")
+            self.command("pulse", dir="stop",speed=.03)
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
+
+    def test_pause_while_coasting_still_releases_on_stale_chassis_feedback(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.b.fb["chassis"]["vx"] = .06
+        self.command("pause")
+        self.assert_paused()
+        self.b.ros["feedback_age_s"]["chassis"] = .1
+        self.pulse()
+        self.assertFalse(self.guard.enabled)
+        self.assertIn("底盘速度反馈过期",self.out[-1]["message"])
+
+    def test_pause_while_arm_is_moving_keeps_control_until_rest(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.b.fb["arm_left"]["vel"][0] = .08
+        self.command("pause")
+        self.assert_paused()
+        for _ in range(40):
+            self.b.advance(.021)
+            self.command("park_ack")
+            self.command("pulse", dir="stop",speed=.03)
+        self.assert_paused()
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
+        self.b.fb["arm_left"]["vel"][0] = 0.
+        for _ in range(20):
+            self.b.advance(.021)
+            self.command("park_ack")
+            self.command("pulse", dir="stop",speed=.03)
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.paused)
+
+    def test_pause_releases_if_arm_moves_again_after_rest(self):
+        self.use_chassis_clock()
+        self.arm()
+        self.b.fb["arm_left"]["vel"][0] = .08
+        self.command("pause")
+        self.b.fb["arm_left"]["vel"][0] = 0.
+        for _ in range(12):
+            self.b.advance(.021)
+            self.command("park_ack")
+        self.assertTrue(self.guard.paused.still)
+        self.b.fb["arm_left"]["vel"][0] = .08
+        self.b.advance(.021)
+        self.command("park_ack")
+        self.assertFalse(self.guard.enabled)
+        self.assertEqual(self.out[-1]["message"],"暂停后上肢仍在运动，请现场确认")
+
     def test_historical_idle_pulse_cannot_shorten_a_fresh_heartbeat(self):
         self.use_chassis_clock()
         self.arm()
@@ -697,17 +767,23 @@ class GuardTests(unittest.TestCase):
         self.assertIsNotNone(self.guard.jog)
         self.assertNotIn(("brake", True), self.b.sent)
 
-    def test_jog_timeout_with_continued_motion_does_not_unlock(self):
+    def test_jog_timeout_with_continued_motion_keeps_holding_without_unlock(self):
         self.arm()
         self.command("jog", arm="right", joint=1, delta=-1)
         self.b.fb["arm_right"]["vel"][0] = -.08
         for _ in range(160):
             self.pulse()
             self.assertNotIn("arm_jog", self.guard.completed)
-            if not self.guard.enabled:
-                break
-        self.assert_released()
-        self.assertIn("停稳", self.out[-1]["message"])
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNotNone(self.guard.jog)
+        self.assertEqual(next(m for m in reversed(self.out) if m["type"] == "status")
+                         ["data"]["arm_jog"]["status"], "holding")
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
+        self.b.fb["arm_right"]["vel"][0] = 0.
+        for _ in range(25):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertEqual(self.guard.completed["arm_jog"]["status"], "incomplete")
 
     def test_slow_motion_toward_joint_limit_does_not_unlock_hold(self):
         fb = self.b.fb["arm_left"]
@@ -1589,10 +1665,9 @@ class GuardTests(unittest.TestCase):
             self.b.fb["arm_left"]["vel"][0] = .075 if i%2 else -.075
             self.pulse()
             self.assertNotIn("ee_step",self.guard.completed)
-            if not self.guard.enabled:
-                break
-        self.assert_released()
-        self.assertIn("保持", self.out[-1]["message"])
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNotNone(self.guard.jog)
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
 
     def test_late_lateral_warning_still_appears_while_waiting_for_rest(self):
         self.run_short_step(along=.004, lateral=0., until_hold=True)
@@ -1626,10 +1701,9 @@ class GuardTests(unittest.TestCase):
             self.b.fb["arm_left"]["vel"][0] = (-1)**i*.04
             self.pulse()
             self.assertNotIn("ee_step", self.guard.completed)
-            if not self.guard.enabled:
-                break
-        self.assert_released()
-        self.assertIn("保持", self.out[-1]["message"])
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNotNone(self.guard.jog)
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
 
     def test_failed_hold_cannot_release_busy_as_a_normal_shortfall(self):
         self.arm()
@@ -2311,16 +2385,22 @@ class GuardTests(unittest.TestCase):
         self.assertIn(("drive", 0, .03, 0), self.b.sent)
         self.assertIn(("brake", False), self.b.sent[first_brake:])
 
-    def test_repeated_motion_after_brake_is_not_a_distance_warning(self):
+    def test_repeated_motion_after_brake_keeps_braking_and_session(self):
         self.coasting_step()
-        for _ in range(15):
+        first = len(self.b.sent)
+        for _ in range(40):
             self.pulse()
-            if not self.guard.enabled:
-                break
-        self.assertFalse(self.guard.enabled)
-        self.assertFalse(self.b.opened)
-        self.assertGreaterEqual(self.b.sent.count(("brake", True)), 10)
-        self.assertIn("停稳", self.out[-1]["message"])
+            self.assertTrue(self.guard.enabled)
+        self.assertTrue(self.guard.step.stopping)
+        self.assertNotIn("step", self.guard.completed)
+        self.assertTrue(all(m in (("drive", 0, 0, 0), ("brake", True)) for m in self.b.sent[first:]))
+        self.assertFalse(any(m.get("level") == "error" for m in self.out))
+        self.b.fb["chassis"]["vx"] = 0.
+        for _ in range(20):
+            self.pulse()
+        self.assertTrue(self.guard.enabled)
+        self.assertIsNone(self.guard.step)
+        self.assertEqual(self.guard.completed["step"]["status"], "incomplete")
 
     def test_feedback_loss_while_step_is_settling_releases_control(self):
         self.coasting_step()

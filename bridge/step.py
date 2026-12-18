@@ -57,10 +57,10 @@ class DistanceStep:
             self.settled_since = None
 
     def _settle(self, now, dt, velocity):
+        # Keep braking until rest is observed. Pending rest never ends the
+        # session; stale feedback, clock and direction faults still do.
         if max(map(abs, velocity)) >= .005:
             self.settled_since = None
-            if self.warning and now - self.braking_since >= self._settle_s:
-                raise ValueError(f"{self.warning}，制动后底盘仍未停稳")
         elif dt > 0:
             if self.settled_since is None:
                 self.settled_since, self.rest_stamp = now, self.stamp
@@ -76,8 +76,6 @@ class DistanceStep:
                 elif not self.warning or now-self.braking_since >= .20:
                     self.done = True
                     self.stopped_yaw = self.yaw
-        if self.warning and not self.done and now - self.braking_since >= .6:
-            raise ValueError(f"{self.warning}，无法确认底盘停稳")
         return self._zero
 
     def _observe(self, sample, now):
@@ -201,14 +199,13 @@ class PauseBrake:
                 or (dt == 0 and (v != self.v or received < self.received - 1e-9))):
             raise ValueError("底盘制动反馈时钟异常")
         self.last_tick = now
-        if not self.parked and now >= self.started + .6:
-            raise ValueError("制动后无法确认底盘停稳")
+        # Not settling only extends the wait under brake. Rest is still
+        # required before any release; feedback, clock and motion after a
+        # confirmed stop still trip.
         moving = max(map(abs, v)) >= .005
         if moving:
             if self.parked:
                 raise ValueError("已请求制动的底盘再次移动")
-            if now >= self.started + DistanceStep._settle_s:
-                raise ValueError("制动后底盘仍未停稳")
             self.rest_since = None
         if dt == 0:
             return False

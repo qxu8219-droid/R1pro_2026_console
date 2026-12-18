@@ -385,8 +385,6 @@ class Jog:
                         or math.dist(point, self.rest_point) > .0005
                         or math.dist(pair["point"], self.rest_point) > .0005
                         or self.axial_drift(distances))
-        if elapsed >= 1. and (moving or drifting):
-            raise Rejected("保持后仍检测到运动，无法确认停稳")
         if elapsed < .20:
             bridge.arm(self.side, self.hold_pose, .08)
             self.commanded = True
@@ -648,7 +646,7 @@ class ControlPause:
             q, fingers = self.baseline
             moving |= separation(joints,q) > .0015 or separation(grips,fingers) > .5
         if moving:
-            if self.still or elapsed >= .60:
+            if self.still:
                 raise Rejected("暂停后上肢仍在运动，请现场确认")
             self.baseline = None
             return False
@@ -662,10 +660,10 @@ class ControlPause:
         elif all(new > old for new, old in zip(frames,self.frames)):
             self.frames = frames
             self.stable_frames += 1
+        # Pending rest only extends the hold; motion after a confirmed stop
+        # still trips.
         self.still = (self.stable_frames >= 3 and now-self.since >= .16
                       and (not self.job or elapsed >= .35))
-        if not self.still and elapsed >= .60:
-            raise Rejected("暂停后无法确认上肢停稳")
         return self.still
 
 
