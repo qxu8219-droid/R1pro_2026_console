@@ -35,8 +35,15 @@ function fixture(status) {
     defaults:async()=>null,listen:fn=>{accept=fn;return ()=>{}},
     command:cmd=>calls.push(cmd),camera:async id=>{calls.push(id);return null},
     model:async()=>({urdf,meshes:{'test.STL':mesh}}),
+    cameraGrid:async active=>{
+      calls.push(active?'preview':'stop-preview')
+      if(!active)return {}
+      const canvas=document.createElement('canvas')
+      return Object.fromEntries(['head_left','head_right','wrist_left','wrist_right'].map(k=>[k,canvas.toDataURL('image/jpeg')]))
+    },
     snapshot:async id=>{
       calls.push('snapshot')
+      if(window.fixture.error)return {error:window.fixture.error}
       const canvas=document.createElement('canvas')
       canvas.width=800;canvas.height=400
       const cameras=['head_left','head_right','wrist_left','wrist_right']
@@ -112,8 +119,17 @@ async function main() {
     await camera('头部左目').waitFor()
     await click('退出模拟')
     assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[])
-    await page.evaluate(()=>window.fixture.start())
+    await page.evaluate(()=>{window.fixture.delay=true;window.fixture.start()})
+    await page.waitForFunction(()=>window.fixture.pending)
+    await page.evaluate(()=>window.fixture.pause())
+    await page.waitForTimeout(480)
+    assert.deepEqual(await page.evaluate(()=>window.fixture.released),[],'do not throw away an in-flight capture on temporary feedback loss')
+    await page.evaluate(()=>window.fixture.pending.finish())
+    await page.waitForTimeout(100)
+    assert.equal(await tiles.count(),0,'unverified snapshots cannot be clicked before fresh feedback')
+    await page.evaluate(()=>{window.fixture.delay=false;window.fixture.pending=null;window.fixture.start()})
     await camera('左腕').waitFor()
+    assert.equal(await page.evaluate(()=>window.fixture.calls.filter(k=>k==='snapshot').length),1)
     await click('放大左腕')
     const box=await camera('左腕').boundingBox()
     const width=Math.min(box.width,2*box.height)
@@ -154,13 +170,31 @@ async function main() {
     await camera('右腕').waitFor()
     await page.evaluate(()=>window.fixture.pause())
     await page.waitForFunction(()=>window.fixture.released.length===3)
-    assert.equal(await tiles.count(),0)
+    const preview=page.getByRole('img',{name:'头部左目预览'})
+    await preview.waitFor()
+    assert.equal(await tiles.count(),4)
     assert.ok(await page.getByRole('button',{name:'重新采集'}).isDisabled(),'stale feedback prevents a new snapshot')
-    await page.evaluate(()=>window.fixture.start())
+    await page.evaluate(()=>{window.fixture.error='腕部画面未同步';window.fixture.start()})
     await click('重新采集')
+    await page.getByText('腕部画面未同步',{exact:true}).waitFor()
+    await preview.waitFor()
+    const attempts=await page.evaluate(()=>window.fixture.picks.length)
+    await preview.click()
+    assert.equal(await marker.count(),0,'preview images are never measurable')
+    assert.equal(await page.evaluate(()=>window.fixture.picks.length),attempts)
+    // A reply can beat a feedback expiry by only a few ms. The image
+    // must wait for a newer status before becoming eligible for picking.
+    await page.evaluate(()=>{window.fixture.error=null;window.fixture.pending=null;window.fixture.delay=true})
+    await click('重新采集')
+    await page.waitForFunction(()=>window.fixture.pending)
+    await page.evaluate(()=>{window.fixture.pause();window.fixture.pending.finish()})
+    await page.waitForTimeout(100)
+    assert.equal(await camera('头部右目').count(),0,'feedback predating the reply cannot validate the new image')
+    await page.evaluate(()=>window.fixture.start())
     await camera('头部右目').waitFor()
+    assert.equal(await preview.count(),0)
     await page.evaluate(()=>window.fixture.end())
-    await page.waitForFunction(()=>window.fixture.released.length===4)
+    await page.waitForFunction(()=>window.fixture.released.length===5)
     assert.equal(await tiles.count(),0)
     assert.ok(await page.evaluate(()=>window.fixture.calls.every(c=>typeof c==='string')),'measurement does not issue commands')
     assert.deepEqual(errors,[])

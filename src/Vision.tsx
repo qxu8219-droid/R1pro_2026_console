@@ -7,7 +7,8 @@ import './vision.css'
 
 const cameras=Object.keys(cameraNames) as CameraId[]
 type Pixel = {camera:CameraId,u:number,v:number}
-type Capture = {frame?:Snapshot, error?:string, loading?:boolean}
+type Capture = {frame?:Snapshot, candidate?:{shot:Snapshot,arrived:number}, error?:string, loading?:boolean}
+const stale = '关节或底盘反馈已过期'
 type Selection = {pixel?:Pixel, reading?:Reading, error?:string, matching?:boolean}
 
 function practiceFrame(s:Status, demo:ReturnType<typeof createDemo>):Snapshot {
@@ -38,9 +39,32 @@ function useBlocked(s:Status|null,pending:boolean,received:number) {
   if(pending||s.enabled||s.data.state.mode!=='disarmed'||motionBusy(s))
     return '切页不会停止运动，请手动停控并确认停稳后再测量'
   if(s.data.dry_run)return ''
-  if(expired===deadline||deadline<=performance.now())return '等待关节与底盘反馈'
+  if(expired===deadline||deadline<=performance.now())return stale
   const {vx,vy,wz}=s.data.feedback.chassis
   return [vx,vy,wz].every(x=>Math.abs(x)<.01)?'':'请保持底盘静止'
+}
+
+// A preview has neither a measurement ID nor a synchronized joint pose.
+// A missing camera should not hide the other three.
+function usePreview(active:boolean) {
+  const [images,update]=useState<Partial<Record<CameraId,string>>>({})
+  useEffect(()=>{
+    if(!active){update({});return}
+    let closed=false, timer=0
+    async function poll(){
+      const images=await window.robot?.cameraGrid(document.visibilityState==='visible').catch(()=>null)
+      if(closed)return
+      update(images||{})
+      timer=window.setTimeout(poll,350)
+    }
+    void poll()
+    return ()=>{
+      closed=true
+      clearTimeout(timer)
+      void window.robot?.cameraGrid(false).catch(()=>{})
+    }
+  },[active])
+  return images
 }
 
 function moved(s:Status,frame:Snapshot) {
@@ -58,9 +82,12 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
   const [zoom,setZoom]=useState<CameraId|null>(null)
   const [capture,setCapture]=useState<Capture>({})
   const [selection,select]=useState<Selection>({})
-  const {frame,loading}=capture
+  const {frame,loading,candidate}=capture
   const {pixel,reading,matching}=selection
   const unavailable=useBlocked(s,pending,received)
+  const previewing=!!s && !demo && !pending && !s.enabled && s.data.state.mode==='disarmed' &&
+    !loadingModel && !frame && !loading && !!(capture.error||unavailable)
+  const preview=usePreview(previewing)
   const cancel=useRef<(()=>void)|null>(null)
   const started=useRef(false)
 
@@ -94,7 +121,7 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
       if(result.id!==id)return invalidate('快照编号不一致，请重新采集')
       clearTimeout(timer)
       timer=window.setTimeout(()=>invalidate('快照已过期，请重新采集'),120000)
-      setCapture({frame:result})
+      setCapture({candidate:{shot:result,arrived:performance.now()},loading:true})
     }
     load().catch(()=>{if(cancel.current===release)invalidate('无法采集四路快照，请重新采集')})
   }
@@ -105,11 +132,24 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
   useLayoutEffect(()=>()=>{cancel.current?.();onReading(undefined)},[onReading])
   useLayoutEffect(()=>{onReading(reading)},[reading,onReading])
   useLayoutEffect(()=>{
+    if(!candidate)return
+    const timer=window.setTimeout(()=>invalidate(stale+'，请重新采集'),2000)
+    return ()=>clearTimeout(timer)
+  },[candidate])
+  useLayoutEffect(()=>{
     if(!frame&&!loading)return
-    if(unavailable||!s)return invalidate('快照已失效，请重新采集')
+    // A transient gap during decoding/transfer must not cancel the SSH
+    // request. Never expose the returned frame until feedback is fresh.
+    if(loading&&unavailable===stale)return
+    if(!s||unavailable)return invalidate((unavailable||'连接已断开')+'，请重新采集')
     if(demo)return
-    if(frame&&moved(s,frame))return invalidate('机器人姿态已变化，请重新采集')
-  },[s,unavailable,frame,loading,demo])
+    // Confirm using a status received after the last image packet, never
+    // the last status before a long download.
+    if(candidate&&received<=candidate.arrived)return
+    const shot=frame??candidate?.shot
+    if(shot&&moved(s,shot))return invalidate('机器人姿态已变化，请重新采集')
+    if(candidate)setCapture({frame:candidate.shot})
+  },[s,unavailable,frame,loading,demo,candidate,received])
 
   async function pick(pixel:Pixel){
     if(!frame||unavailable||matching)return
@@ -126,15 +166,15 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
     } catch {finish({error:'测量未完成，请重新采集'})}
   }
   const controlling=pending||s?.enabled
-  const badge=pending?'申请控制中':s?.enabled?'已使能':demo?'模拟场景':frame?'同步快照':!s?'未连接':'只读'
-  const error=unavailable||capture.error||selection.error
-  const tip=loadingModel?'正在加载模型…':loading?'采集四路快照中，请保持机器人与场景静止':matching?
+  const badge=pending?'申请控制中':s?.enabled?'已使能':demo?'模拟场景':frame?'同步快照':previewing?'仅预览 · 不可测量':!s?'未连接':'只读'
+  const error=controlling?unavailable:capture.error||unavailable||selection.error
+  const tip=loadingModel?'正在加载模型…':candidate?'正在核对拍摄姿态…':loading?'采集四路快照中，请保持机器人与场景静止':matching?
     '正在匹配其他视角…':reading?'点击其他特征点可重新测量，物品移动后请重新采集':'点击任意画面中至少两个镜头可见的清晰特征点'
   return <>
     <section className="panel vision-work">
       <div className="vision-tools">
         <h2><Crosshair/>单点测距</h2>
-        <span className={'badge'+(controlling?' amber':frame?' green':'')}>{badge}</span>
+        <span className={'badge'+(controlling||previewing?' amber':frame?' green':'')}>{badge}</span>
         <div className="push"/>
         {simulate?<button className="btn primary" onClick={simulate}>模拟练习</button>:<>
           <button className="btn" disabled={!pixel&&!selection.error} onClick={()=>select({})}><X/>清除选点</button>
@@ -143,7 +183,7 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
         </>}
       </div>
       <div className={'vision-grid'+(zoom?' single':'')}>
-        {cameras.map(camera=><CameraTile key={camera} frame={frame} camera={camera} zoom={zoom} setZoom={setZoom}
+        {cameras.map(camera=><CameraTile key={camera} frame={frame} preview={previewing?preview[camera]:undefined} camera={camera} zoom={zoom} setZoom={setZoom}
           pixel={pixel} loading={loading} pick={pick} failed={()=>invalidate('快照尺寸不匹配或无法解码，请重新采集')}/>)}
       </div>
       <div className={'vision-hint'+(error?' warn':'')} role="status">
@@ -154,8 +194,8 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
   </>
 }
 
-function CameraTile({frame,camera,zoom,setZoom,pixel,loading,pick,failed}:{
-  frame?:Snapshot,camera:CameraId,zoom:CameraId|null,setZoom:(id:CameraId|null)=>void,
+function CameraTile({frame,preview,camera,zoom,setZoom,pixel,loading,pick,failed}:{
+  frame?:Snapshot,preview?:string,camera:CameraId,zoom:CameraId|null,setZoom:(id:CameraId|null)=>void,
   pixel?:Pixel,loading?:boolean,pick:(p:Pixel)=>void,failed:()=>void
 }){
   const [width,height]=frame?.sizes[camera]??[1,1]
@@ -174,14 +214,14 @@ function CameraTile({frame,camera,zoom,setZoom,pixel,loading,pick,failed}:{
     {frame?<img key={frame.id} src={frame.images[camera]} alt={label+'测量快照'} draggable={false} onClick={click}
       onError={failed} onLoad={({currentTarget:img})=>{
         if(img.naturalWidth!==width||img.naturalHeight!==height)failed()
-      }}/>:loading?<LoaderCircle className="spin"/>:<CameraOff/>}
+      }}/>:preview?<img className="vision-preview" src={preview} alt={label+'预览'} draggable={false}/>:loading?<LoaderCircle className="spin"/>:<CameraOff/>}
     {active&&<svg className="point-marker" viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
       <g transform={`translate(${pixel.u} ${pixel.v}) scale(${width/(zoom?900:460)})`} stroke="white" strokeWidth="2" fill="none">
         <circle r="10"/><path d="M-17 0H-5M5 0H17M0-17V-5M0 5V17"/><circle r="3" fill="#ff9e25" stroke="none"/>
       </g>
     </svg>}
     <span>{label}</span>
-    <button aria-label={zoom?'恢复四宫格':'放大'+label} disabled={!frame&&!zoom} onClick={()=>setZoom(zoom?null:camera)}>
+    <button aria-label={zoom?'恢复四宫格':'放大'+label} disabled={!frame&&!preview&&!zoom} onClick={()=>setZoom(zoom?null:camera)}>
       {zoom?<Grid2X2/>:<Maximize2/>}
     </button>
   </div>
