@@ -125,7 +125,7 @@ class SolveTests(unittest.TestCase):
                         q = self.solver.solve(side, START.copy(), axis, mm)
                         self.assertIsInstance(q, list)
                         self.assertEqual(len(q), 7)
-                        self.assertLessEqual(max(abs(a - b) for a, b in zip(q, START)), math.radians(5))
+                        self.assertTrue(all(lo <= v <= hi for v,(lo,hi) in zip(q,self.solver.limits[side])))
                         end_p, end_r = forward(side, q)
                         np.testing.assert_allclose(end_p - p, np.eye(3)[index] * mm / 1000, atol=2e-5)
                         np.testing.assert_allclose(end_r, r, atol=5e-5)
@@ -273,12 +273,16 @@ class SolveTests(unittest.TestCase):
                     self.solver.solve("left", START, "x", 1)
                 self.assertIs(type(caught.exception), ValueError)
 
-    def test_unreachable_and_large_joint_step(self):
-        # Nearly straight elbow, requiring a large bend to shorten the reach.
+    def test_large_joint_excursion_does_not_bypass_singularity_or_path_checks(self):
         q = [0., 0., 0., -.25, 0., 0., 0.]
-        for mm in (20, -20):
-            with self.assertRaisesRegex(IKPlanRejected, "超过 5°"):
-                self.solver.solve("left", q, "z", mm)
+        end = self.solver.solve("left", q, "z", 20)
+        self.assertGreater(max(abs(a-b) for a,b in zip(end,q)), math.radians(5))
+        with self.assertRaisesRegex(IKPlanRejected, "奇异"):
+            self.solver.solve("left", q, "z", -20)
+        # Reaching the endpoint alone is insufficient when intermediate
+        # samples of the fitted path leave the Cartesian tolerance.
+        with self.assertRaisesRegex(IKPlanRejected, "路径或朝向"):
+            self.solver.plan("left", q, "z", 20, [0.]*4, q, self.solver.limits["left"])
 
     def test_goal_must_respect_limit_margin(self):
         solver = load(fixture().replace('lower="-2.7"', 'lower="-1.40"'))

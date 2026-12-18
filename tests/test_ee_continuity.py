@@ -10,6 +10,40 @@ from test_kinematics import START, fixture, load, np
 
 @unittest.skipIf(np is None, "IK requires NumPy")
 class ContinuityTests(unittest.TestCase):
+    def test_large_joint_travel_is_time_scaled_and_can_settle_after_jitter(self):
+        ik = load(fixture())
+        for q, axis, mm, period in [
+            (START[:3]+[-.20]+START[4:], "x", -5, .020),
+            ([.395,1.425,.03,.153,-.379,.497,-.164], "z", -20, .022),
+        ]:
+            with self.subTest(axis=axis, mm=mm, period=period):
+                b, events = FakeROS(), []
+                with patch.object(guard, "ArmKinematics", return_value=ik):
+                    g = guard.Guard(b, "R1PRO", "2.4.0", events.append, lambda:b.now, b.advance, Mock())
+                b.fb["arm_left"]["pos"] = q.copy()
+                origin = ik.tip_position("left", q, b.sample["torso"])
+                b.fb["ee_left"]["pos"] = origin.copy()
+                g.tick()
+                g.tick([dict(op="arm", stamp=g.serial)])
+                g.tick([dict(op="ee", arm="left", axis=axis, mm=mm, stamp=g.serial)])
+                job = g.jog
+                self.assertIsNotNone(job, events[-1].get("message"))
+                self.assertGreater(guard.separation(q,job.target),math.radians(5))
+                for _ in range(750):
+                    b.advance(period)
+                    b.fb["arm_left"]["pos"] = job.last.copy()
+                    b.fb["ee_left"]["pos"] = ik.tip_position("left",job.last,b.sample["torso"])
+                    g.tick([dict(op="pulse", stamp=g.serial, dir="stop", speed=.03)])
+                    if g.jog is None:
+                        break
+                self.assertTrue(g.enabled)
+                self.assertEqual(g.completed["ee_step"]["status"], "done")
+                self.assertAlmostEqual(g.completed["ee_step"]["displacement_mm"],mm,delta=.05)
+                history = [q]*4 + [m[2] for m in b.sent if m[0]=="arm"]
+                self.assertEqual(history[4], q)
+                for order, limit in enumerate((guard.JOG_SPEED, guard.JOG_ACCEL, guard.JOG_JERK), 1):
+                    self.assertLessEqual(np.max(abs(np.diff(history,n=order,axis=0)))/period**order,limit+1e-8)
+
     def test_repeated_xyz_steps_start_at_servo_reference_without_accumulating_offset(self):
         ik = load(fixture())
         for side in ("left", "right"):

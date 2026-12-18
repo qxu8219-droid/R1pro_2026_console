@@ -196,8 +196,10 @@ class Jog:
             if not (lo <= q <= hi and lo <= goal <= hi):
                 raise Rejected("关节已接近限位")
         peak = separation(start, target)
-        if not 1e-6 < peak <= math.radians(5) + 1e-12:
-            raise Rejected("单关节位移无效或超过 5°")
+        if peak <= 1e-6:
+            raise Rejected("机械臂位移无效")
+        if ee_start is None and peak > math.radians(5) + 1e-12:
+            raise Rejected("手动关节步进超过 5°")
         self.side, self.torso, self.limits = side, torso, limits
         self.start, self.target, self.last = start, target, start
         self.path, self.reference, self.request_stamp = path, reference, request_stamp
@@ -235,6 +237,9 @@ class Jog:
             # reference to 7.5 mm/s, i.e. <=0.75 mm over the 100 ms freshness window.
             self.duration = max(self.duration, 2.1875 * abs(fields["mm"]) / 7.5,
                                 path.duration(JOG_SPEED, JOG_ACCEL, JOG_JERK))
+            # Wall time can outpace the bounded trajectory clock. Allow
+            # scheduling jitter, but never chase a stalled arm indefinitely.
+            self.ee_deadline = now + 1.2 * self.duration + .6
 
     def leading_at_goal(self, along):
         # Feedback can enter the target band well before the ramp finishes.
@@ -466,8 +471,10 @@ class Jog:
                     raise IKPlanRejected("首帧保持目标已过期")
             close = (close and all(abs(value - abs(self.fields["mm"])) <= self.tolerance for value in distances)
                      and separation(pair["pos"], self.target) < math.radians(.3))
-            if self.hold_pose is not None or ahead or now - self.started > self.duration + .6:
+            if self.hold_pose is not None or ahead or now > self.ee_deadline:
                 return self.settle_hold(bridge, sample, now, distances, ahead, close, notices, send)
+            if u == 1:
+                self.ee_deadline = min(self.ee_deadline, now + .6)
             self.command_fraction = scale
         elif self.hold_pose is not None or now - self.started > self.duration + .6:
             return self.settle_hold(bridge, sample, now, None, False, close, notices, send)
@@ -824,7 +831,12 @@ class Guard:
             refusal = self.start_jog(cmd, sample, now, issued[0] + MAX_STAMP_AGE)
             if refusal is not None:
                 return refusal
-            self.send(event("info", "开始关节步进" if op == "jog" else "开始末端位移"))
+            message = "开始关节步进"
+            if op == "ee":
+                index = max(range(7), key=lambda i: abs(self.jog.offset[i]))
+                message = (f"开始末端位移 · 目标关节变化最大为 J{index+1} "
+                           f"{math.degrees(self.jog.offset[index]):+.2f}°，规划 {self.jog.duration:.2f} s")
+            self.send(event("info", message))
         elif op == "grip" and type(delta) is int and abs(delta) in (2, 5, 10):
             pos = fb["gripper_" + side]["pos"]
             if not -1 <= pos <= 101:

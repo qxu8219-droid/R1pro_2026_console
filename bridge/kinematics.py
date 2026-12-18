@@ -10,7 +10,6 @@ if __package__:
 _IK_LEVER = .30  # metres per radian, for both Jacobian and residual
 _IK_MARGIN = math.radians(.5)
 _IK_SOFT_LIMIT = math.radians(15)
-_IK_MAX_CHANGE = math.radians(5)
 
 
 class IKPlanRejected(ValueError):
@@ -186,9 +185,7 @@ class CartesianPath:
         # A Bezier curve and each derivative stay in their control hull.
         # Check the full interval for both the measured and command domains.
         for row in controls:
-            for q, origin, bias, (lo, hi) in zip(row, self.start, self.bias, limits):
-                if abs(q-origin) > _IK_MAX_CHANGE + 1e-12:
-                    raise IKPlanRejected("末端轨迹关节变化超过 5°，请减小步长")
+            for q, bias, (lo, hi) in zip(row, self.bias, limits):
                 if not all(lo + _IK_MARGIN <= v <= hi - _IK_MARGIN for v in (q, q+bias)):
                     raise IKPlanRejected("末端轨迹或保持参考接近关节限位")
 
@@ -355,8 +352,6 @@ class ArmKinematics:
                 q += step / max(1., abs(step).max() / .045)
                 if not np.isfinite(q).all():
                     raise ValueError("末端求解数值异常")
-                if abs(q - start).max() > _IK_MAX_CHANGE:
-                    raise IKPlanRejected("末端步进所需关节变化超过 5°，请减小步长")
             else:
                 raise IKPlanRejected("末端目标不可达或求解未收敛")
         _ik_check_time(started)

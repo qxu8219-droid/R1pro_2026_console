@@ -88,7 +88,7 @@ class GuardTests(unittest.TestCase):
         self.ik.solve.return_value = [0.03, -0.01, 0.04, 0.01, 0.02, -0.05, 0.01]
         def straight_path(side, q, axis, mm, torso, ref, limits):
             end = self.ik.solve(side, q, axis, mm, torso)
-            if not guard.vector(end, 7) or guard.separation(end, q) > math.radians(5):
+            if not guard.vector(end, 7):
                 raise ValueError("invalid synthetic IK answer")
             knots = [q, *[[x+(v-x)*t for x,v in zip(q,end)] for t in (1/3, 2/3)], end]
             path = CartesianPath(knots, ref, limits)
@@ -1624,7 +1624,7 @@ class GuardTests(unittest.TestCase):
                 self.guard.tick()
 
     def test_unsafe_ik_targets_are_refused(self):
-        for goal in [[math.nan] * 7, [0.0] * 7, [0.0] * 6, [math.radians(5.01)] * 7]:
+        for goal in [[math.nan] * 7, [0.0] * 7, [0.0] * 6, [math.inf] * 7]:
             with self.subTest(goal=goal):
                 self.ik.solve.return_value = goal
                 self.command("arm")
@@ -1633,6 +1633,12 @@ class GuardTests(unittest.TestCase):
                 self.assertFalse(self.guard.enabled)
                 self.assertFalse(any(m[0] == "arm" for m in self.b.sent))
                 self.guard.tick()
+
+    def test_manual_jog_still_rejects_unsupported_angles(self):
+        self.arm()
+        self.command("jog", arm="left", joint=4, delta=6)
+        self.assert_released()
+        self.assertFalse(any(m[0]=="arm" for m in self.b.sent))
 
     def test_ik_must_recheck_fresh_feedback_before_publication(self):
         self.arm()
