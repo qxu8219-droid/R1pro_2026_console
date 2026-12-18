@@ -112,9 +112,15 @@ function makeView(id:CameraId) {
     svg+=paint(ring(x,y,z,.006),'#fff')
   }
 
+  function direction(u:number,v:number){
+    return new Vector3(2*u/width-1,1-2*v/height,0).unproject(camera).sub(camera.position).normalize()
+  }
+  function projectPoint(world:XYZ):[number,number]{
+    const p=new Vector3(...world).project(camera)
+    return [(1+p.x)*width/2,(1-p.y)*height/2]
+  }
   function pick(u:number,v:number):XYZ|null {
-    const dir=new Vector3(2*u/width-1,1-2*v/height,0).unproject(camera).sub(camera.position).normalize()
-    const ray=new Ray(camera.position,dir)
+    const ray=new Ray(camera.position,direction(u,v))
     // The faces are in paint order, so the last covering face is visible.
     const hit=new Vector3()
     for(let i=faces.length-1;i>=0;i--){
@@ -125,7 +131,7 @@ function makeView(id:CameraId) {
     }
     return null
   }
-  return {image:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg+'</svg>'),pick}
+  return {image:'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg+'</svg>'),pick,direction,projectPoint}
 }
 
 export function createDemo(){
@@ -137,5 +143,10 @@ export function createDemo(){
     if(!(u>=0&&u<width&&v>=0&&v<height))return null
     return cameras[camera].pick(u,v)
   }
-  return {images,width,height,point}
+  function ray(camera:CameraId,u:number,v:number){
+    if(!point(camera,u,v))throw Error('请点击物品表面或工作台')
+    return {origin:views[camera],direction:cameras[camera].direction(u,v).toArray()}
+  }
+  function project(camera:CameraId,world:XYZ){return cameras[camera].projectPoint(world)}
+  return {images,width,height,point,ray,project}
 }
