@@ -10,6 +10,7 @@ export type Translation = Exclude<Direction,'turn_left'|'turn_right'|'stop'>
 export type Travel = {op:'step', dir:Translation, mm:number, speed:number}
 export type EndMove = {op:'ee', arm:Side, axis:Axis, mm:number}
 export type JointMove = {op:'jog',arm:Side,joint:number,delta:number}
+export type StepOp = 'step'|'ee'|'jog'|'grip'
 type Motion = {active:boolean,status:'idle'|'running'|'holding'|'incomplete'|'done',progress:number}
 type Bounds = [number,number][]
 export type Command = {op:'arm'} | {op:'stop'} | {op:'pulse',dir:Direction,speed:number} |
@@ -20,7 +21,7 @@ export type Status = {
   enabled:boolean, reason:string,
   data:{
     version:string, dry_run:boolean, t:number,
-    state:{mode:string,brake_engaged:boolean|null,has_owner:boolean,is_owner:boolean,armed_elapsed_s:number|null},
+    state:{mode:string,brake_engaged:boolean|null,brake_requested?:boolean,has_owner:boolean,is_owner:boolean,armed_elapsed_s:number|null},
     ros:{online:boolean,control_ready:boolean,feedback_age_s: Record<string,number|null>},
     feedback:{
       bms:{soc:number,voltage:number,current:number},
@@ -31,14 +32,14 @@ export type Status = {
       gripper_left:{pos:number,effort:number},gripper_right:{pos:number,effort:number}
     },
     joint_limits: Partial<Record<Group,Bounds>>,
-    arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number},
+    arm_jog:Motion & {arm?:Side,joint?:number,delta_deg?:number,traveled_deg?:number},
     step:Motion & {dir?:Translation,mm?:number,traveled_mm?:number},
     ee_step:Motion & {arm?:Side,mm?:number,displacement_mm?:number,lateral_mm?:number,axis?:Axis,reason:string},
     grip:{active:boolean,until?:number}
   }
 }
 export type Notice = Status | {type:'closed',reason:string} |
-  {type:'event',level:Level,message:string,code?:'plan_rejected'|'native_stop'|'stop_unconfirmed'}
+  {type:'event',level:Level,message:string,code?:'plan_rejected'|'native_stop'|'stop_unconfirmed',op?:StepOp,stamp?:number}
 declare global {
   interface Window { robot?: {
     defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,
@@ -74,14 +75,19 @@ export function jointData(s:Status|null, group:Group) {
 export function motionBusy(s:Status|null) {
   return !!s && (s.data.step.active || s.data.ee_step.active || s.data.arm_jog.active || s.data.grip.active)
 }
-export function precisionReady(s:Status|null, op:'step'|'jog'|'ee', side:Side) {
+export function chassisStationary(s:Status|null) {
+  const v=s?.data.feedback.chassis
+  return !!v && [v.vx,v.vy,v.wz].every(value=>Number.isFinite(value)&&Math.abs(value)<.01)
+}
+export function precisionReady(s:Status|null, op:StepOp, side:Side) {
   if(!s)return false
   const age=(key:string)=>{
     const value=s.data.ros.feedback_age_s[key]
     return value!=null&&value>=0&&value<.1
   }
-  if(!age('chassis')||!fresh(s,'chassis'))return false
+  if(!age('chassis')||!fresh(s,'chassis')||!chassisStationary(s))return false
   if(op==='step')return true
+  if(op==='grip')return fresh(s,'gripper_'+side)
   if(!age('torso')||!age('arm_'+side)||!jointData(s,side)||!jointData(s,'torso'))return false
   return op==='jog'||(age('ee_'+side)&&s.data.feedback[`ee_${side}`]?.frame==='base_link'&&!s.data.ee_step.reason)
 }

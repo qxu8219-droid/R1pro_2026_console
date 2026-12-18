@@ -4,7 +4,7 @@ import {Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, 
 import {Viewport} from './Viewport'
 import {Controls,bindings,type Tool} from './Controls'
 import {ArmDialog,ConnectDialog,Device,Diagnostics,Logs} from './Panels'
-import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,precisionReady,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
+import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,precisionReady,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login,type StepOp} from './protocol'
 import {version} from '../package.json'
 import './style.css'
 import './motion.css'
@@ -23,7 +23,7 @@ function App(){
   const [side,setSide]=useState<Side>('left')
   const [showJoints,setShowJoints]=useState(true)
   const [distance,setDistance]=useState(false)
-  const waiting=useRef<Command['op']|null>(null)
+  const waiting=useRef<{op:StepOp,stamp:number}|null>(null)
   const awaitingReadOnly=useRef(false)
   const [loading,setLoading]=useState(false)
   const [speed,setSpeed]=useState(.03)
@@ -128,6 +128,11 @@ function App(){
     if(next!==0)stop('离开操控台')
     setPage(next)
   },[stop])
+  function reviewLatest(){
+    if(!enabled)return go(2)
+    const message=entries[0]?.message
+    if(message)setAlert(prev=>prev?.fault||prev?.brakeWarning?prev:{toast:message})
+  }
   const pulse=useCallback(()=>{
     if(!armed.current||!requested.current)return
     send({op:'pulse',speed:rate.current,dir:held.current.dir})
@@ -177,8 +182,10 @@ function App(){
         setLink('online')
         accept(msg)
       }else{
-        if(msg.level==='warn'&&msg.code==='plan_rejected'&&waiting.current==='ee'){
-          // Only a definitive "never started" response releases this wait.
+        const request=waiting.current
+        if(msg.level==='warn'&&msg.code==='plan_rejected'&&request&&
+          msg.op===request.op&&msg.stamp===request.stamp){
+          // Only a matching "never started" response releases this wait.
           clearWaiting()
           showCause(msg.message)
         }else if(msg.level==='warn'&&msg.code==='native_stop'){
@@ -263,11 +270,18 @@ function App(){
   function step(c:Command){
     if(!armed.current||!requested.current||waiting.current||motionBusy(latest.current)||held.current.id||
       page!==0||dialog||c.op==='pulse'||c.op==='arm'||c.op==='stop')return
-    if(c.op!=='grip'&&!precisionReady(latest.current,c.op,c.op==='step'?side:c.arm))return
+    if(!latest.current||!precisionReady(latest.current,c.op,c.op==='step'?side:c.arm))return
     if(!demo.current){
-      if(performance.now()-lastUpdate.current>=300){stop('反馈延迟，已取消动作');return}
+      const age=performance.now()-lastUpdate.current
+      if(age>550){stop('界面超过 550 ms 未收到状态反馈，请现场确认停车');return}
+      if(age>=300){
+        const message='反馈延迟，本次动作未发送，请等待反馈恢复。'
+        showCause(message)
+        log(message,'warn')
+        return
+      }
       clearNotice()
-      waiting.current=c.op
+      waiting.current={op:c.op,stamp:latest.current.stamp}
       setBusy(true)
       clearTimeout(busyTimer.current)
       busyTimer.current=window.setTimeout(()=>{
@@ -317,7 +331,8 @@ function App(){
       {page===1&&<Diagnostics s={s} demo={practice}/>}
       {page===2&&<Logs entries={entries}/>}
     </main>
-    <footer><Terminal/><button className={'recent '+entries[0]?.level} onClick={()=>go(2)}><time>{entries[0]?.time}</time><span>{entries[0]?.message}</span><ChevronRight/></button>
+    <footer><Terminal/><button className={'recent '+entries[0]?.level} onClick={reviewLatest}
+      title={enabled?'在操控台查看最近一条消息':'查看操作记录'}><time>{entries[0]?.time}</time><span>{entries[0]?.message}</span><ChevronRight/></button>
       <span className="push">ROS 2 Humble</span><i/>SDK {s?.sdk||'—'}<i/>R1 Console v{version}
     </footer>
     {(cause||brakeWarning||toast)&&<div role="alert" className={'toast'+(cause||brakeWarning?' control-notice':'')}>

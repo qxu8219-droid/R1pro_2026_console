@@ -53,7 +53,7 @@ function mockRobot(status) {
       status.data.state.mode=enabled?'armed':'disarmed'
       send()
     },
-    notice(level,message,code){accept({type:'event',level,message,code})},
+    notice(level,message,code,op,stamp){accept({type:'event',level,message,code,op,stamp})},
     load(i){requests[i]({urdf,meshes:{'test.STL':vertices}})},
     fail(i){requests[i]({urdf:'<robot/>',meshes:{}})},
     requests,commands,status,send,
@@ -188,9 +188,104 @@ async function main(){
     await page.evaluate(()=>window.fixture.fail(3))
     await page.getByText('重试加载模型').waitFor()
     await arm()
+    const feedback=page.locator('.motion-progress')
+    const button=name=>page.getByRole('button',{name,exact:true})
+    async function checkRefusal(op,action){
+      const count=await calls(op)
+      await action.click()
+      assert.equal(await calls(op),count+1)
+      assert.ok(await action.isDisabled())
+      await page.evaluate(op=>{
+        const f=window.fixture
+        const {stamp}=f.commands.findLast(c=>c.op===op)
+        f.notice('warn','请求未执行','plan_rejected',op,stamp)
+      },op)
+      await elapse(800)
+      assert.equal(await calls('stop'),0,'a confirmed unsent request must not time out')
+      assert.ok(await action.isEnabled())
+      assert.equal(await calls(op),count+1,'no automatic resubmission')
+    }
+    await click('距离步进')
+    await click('中速')
+    // A new action with an old local sample must never be sent or retried.
+    // A fresh update before the telemetry watchdog can preserve the session.
+    await page.evaluate(()=>{window.fixture.send();window.fixture.pause()})
+    await elapse(310)
+    await click('前进')
+    assert.match(await reason(),/反馈延迟.*未发送/)
+    await page.evaluate(()=>window.fixture.start())
+    await elapse(800)
+    assert.equal(await calls('step'),0)
+    assert.equal(await calls('stop'),0)
+    // A released manual command does not mean the chassis is stationary.
+    // Every one-shot control has to wait, including the gripper.
+    await page.evaluate(()=>{const f=window.fixture;f.status.data.feedback.chassis.vy=-.01;f.send()})
+    await page.getByText('请等待底盘停稳再执行单步。',{exact:true}).waitFor()
+    assert.ok(await button('前进').isDisabled())
+    assert.ok(await button('停止').isEnabled())
+    await click('机械臂')
+    assert.ok(await button('左臂 J1 增加 1°').isDisabled())
+    await click('末端')
+    assert.ok(await button('上').isDisabled())
+    await click('夹爪')
+    assert.ok(await page.locator('.gripper .step button').last().isDisabled())
+    await click('底盘')
+    await click('按住移动')
+    assert.ok(await button('前进').isEnabled())
+    await click('距离步进')
+    await page.evaluate(()=>{const f=window.fixture;f.status.data.feedback.chassis.vy=0;f.send()})
+    for(const [op,key,action,fields,measurement,outcome] of [
+      ['step','step',button('前进'),{dir:'forward',mm:50,traveled_mm:54.6},'54.6 / 50 mm','距离偏差'],
+      ['jog','arm_jog',button('左臂 J1 增加 1°'),{arm:'left',joint:1,delta_deg:1,traveled_deg:.42},'0.42° / 1°','未到位'],
+    ]){
+      if(op==='jog')await click('机械臂')
+      await action.click()
+      const count=await calls(op)
+      const pulses=await calls('pulse')
+      if(op==='step')assert.equal(await page.evaluate(()=>window.fixture.commands.find(c=>c.op==='step').speed),.06)
+      await page.evaluate(({key,fields})=>{
+        const f=window.fixture
+        f.status.data[key]={...fields,active:true,status:'holding',progress:.99}
+        f.send()
+        f.notice('warn','本步偏差，等待停稳')
+      },{key,fields})
+      await feedback.getByText('等待停稳',{exact:true}).waitFor()
+      await elapse(800)
+      assert.ok(await action.isDisabled())
+      assert.ok(await button('夹爪').isDisabled())
+      assert.ok(await button('停止并释放控制').isEnabled())
+      assert.equal(await page.locator('.pad .pushed').count(),0,'holding should not indicate a drive command')
+      await page.evaluate(key=>{
+        const f=window.fixture
+        Object.assign(f.status.data[key],{active:false,status:'incomplete'})
+        if(key==='step')f.status.data.state.brake_requested=true
+        f.send()
+      },key)
+      await feedback.getByText(outcome,{exact:true}).waitFor()
+      assert.ok((await feedback.innerText()).includes(measurement))
+      assert.doesNotMatch(await feedback.innerText(),/已完成|100%/)
+      await expiresIn(4200)
+      assert.match(await page.locator('.enable-zone').innerText(),/已请求制动.*下次底盘运动将松闸/)
+      assert.ok(await action.isEnabled())
+      // Reviewing the last notification should not navigate away from controls.
+      await page.locator('footer .recent').click()
+      assert.match(await reason(), /本步偏差/)
+      await click('关闭通知')
+      assert.equal(await calls('stop'),0)
+      assert.ok(await action.isEnabled())
+      assert.equal(await calls(op),count)
+      assert.ok(await calls('pulse')>pulses)
+      await checkRefusal(op,action)
+    }
+    await click('夹爪')
+    await checkRefusal('grip',page.locator('.gripper .step button').last())
     await click('末端')
     await click('上')
-    await page.evaluate(()=>window.fixture.notice('warn','末端请求未执行：目标不可达','plan_rejected'))
+    await page.evaluate(()=>{
+      const f=window.fixture
+      const {stamp}=f.commands.findLast(c=>c.op==='ee')
+      f.notice('warn','末端请求未执行 · 目标不可达','plan_rejected','ee',stamp)
+    })
     assert.match(await reason(),/目标不可达/)
     const beforePulse=await calls('pulse')
     await elapse(800)
@@ -210,7 +305,6 @@ async function main(){
     assert.match(await reason(),/末端侧偏提醒/)
     const onWarning=await calls('pulse')
     await elapse(800)
-    const feedback=page.locator('.motion-progress')
     assert.match(await feedback.innerText(),/侧偏 1\.22 mm/)
     await page.evaluate(()=>{
       Object.assign(window.fixture.status.data.ee_step,{progress:.6,displacement_mm:3,lateral_mm:2.6})
@@ -330,6 +424,13 @@ async function main(){
     await expiresIn()
     await arm()
     await click('上')
+    await page.evaluate(()=>{
+      const f=window.fixture
+      const {stamp}=f.commands.findLast(c=>c.op==='ee')
+      f.notice('warn','其他动作未执行','plan_rejected','step',stamp)
+      f.notice('warn','之前的动作未执行','plan_rejected','ee',stamp-1)
+      f.notice('warn','缺少操作信息','plan_rejected')
+    })
     await page.evaluate(()=>window.fixture.notice('warn','普通提示'))
     await elapse(800)
     assert.equal(await calls('stop'),3,'warnings cannot dismiss the motion watchdog')

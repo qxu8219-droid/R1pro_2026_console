@@ -77,6 +77,24 @@ test('Precision buttons reject stale motion feedback before sending',()=>{
   assert.equal(precisionReady(s,'step','left'),false)
 })
 
+test('Single actions require a fresh stationary chassis on all three axes',()=>{
+  const {precisionReady}=require('../src/protocol.ts')
+  for(const op of ['step','jog','ee','grip']){
+    for(const key of ['vx','vy','wz']){
+      const s=start()
+      const ready=()=>precisionReady(s,op,'left')
+      for(const value of [.01,-.01,.06,-.06,NaN,undefined]){
+        s.data.feedback.chassis[key]=value
+        assert.equal(ready(),false,op+' '+key+' '+value)
+      }
+      s.data.feedback.chassis[key]=-.009
+      assert.equal(ready(),true)
+      s.data.ros.feedback_age_s.chassis=.1
+      assert.equal(ready(),false)
+    }
+  }
+})
+
 test('Gripper exercise blocks other movement until its 1.5 second hold ends',()=>{
   let s=simulate(start(),{op:'grip',arm:'right',delta:-2},10)
   assert.ok(motionBusy(s))

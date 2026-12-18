@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {ArrowDown,ArrowLeft,ArrowRight,ArrowUp,RotateCcw,RotateCw,LockKeyhole,UnlockKeyhole,Square,SlidersHorizontal,Minus,Plus,Keyboard,ChevronsLeftRight,ChevronsRightLeft} from 'lucide-react'
-import {angular,degrees,directionNames,fmt,fresh,speedLevels,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis} from './protocol'
+import {angular,chassisStationary,degrees,directionNames,fmt,fresh,speedLevels,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis} from './protocol'
 
 const pad=[
   ['q','turn_left', RotateCcw],['w','forward',ArrowUp],['e','turn_right',RotateCw],
@@ -34,10 +34,11 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
     tool==='末端'&&side===ee.arm?ee:null
   if(!current||current.status==='idle')return null
   const amount=Math.round(current.progress*100)
-  const result=current.status==='holding'?'等待停稳':current.status==='incomplete'?'未到位':
+  const result=current.status==='holding'?'等待停稳':current.status==='incomplete'?(current===step?'距离偏差':'未到位'):
     current.active?amount+'%':current===ee?'轴向到位':'已完成'
+  const jointTravel=jog.traveled_deg==null?'':fmt(jog.traveled_deg,2)+'° / '
   const label=current===step?`${directionNames[step.dir!]} · 估算 ${fmt(step.traveled_mm)} / ${step.mm} mm`:
-    current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jog.delta_deg}°`:
+    current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jointTravel}${jog.delta_deg}°`:
     `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
   return <div className="motion-progress">
     <span>{label}</span><strong>{result}</strong>
@@ -84,13 +85,19 @@ export function Controls(p:Props) {
   const valid=Number.isInteger(mm)&&mm>=10&&mm<=300
   const enabled=!!s?.enabled
   const locked=p.dir!=='stop'||p.busy
-  const precision=tool==='机械臂'?'jog':tool==='末端'?'ee':tool==='底盘'&&distance?'step':null
-  const stale=!!s&&!!precision&&!precisionReady(s,precision,side)
-  const canMove=enabled&&!p.busy&&!stale
+  const precision=tool==='机械臂'?'jog':tool==='末端'?'ee':tool==='夹爪'?'grip':distance?'step':null
+  const blocked=!!s&&!!precision&&!precisionReady(s,precision,side)
+  const canMove=enabled&&!p.busy&&!blocked
   const arm=fresh(s,'arm_'+side)?s?.data.feedback[`arm_${side}`].pos:null
   const gripPos=fresh(s,'gripper_'+side)?s?.data.feedback[`gripper_${side}`].pos:null
   const i=speedLevels.indexOf(p.speed)
-  const hint=!s?'连接机器人或进入模拟练习后可使能。':s.reason||(stale?'等待有效的步进反馈，请检查设备诊断。':!enabled?'使能将释放底盘刹车，请先确认周围安全。':(p.busy?'执行中，按 Esc 可中止并释放控制。':'按 Esc 或切出窗口将停控并释放控制权。'))
+  const brakeRequested=enabled&&s?.data.state.brake_requested
+  const hint=!s?'连接机器人或进入模拟练习后可使能。':s.reason||
+    (p.busy?'执行中，按 Esc 可中止并释放控制。':
+     blocked&&fresh(s,'chassis')&&!chassisStationary(s)?'请等待底盘停稳再执行单步。':
+     blocked?'等待有效的步进反馈，请检查设备诊断。':
+     !enabled?'使能将释放底盘刹车，请先确认周围安全。':
+     brakeRequested?'已请求制动，下次底盘运动将松闸。':'按 Esc 或切出窗口将停控并释放控制权。')
   return <section className="panel controls side-panel">
     <h2><SlidersHorizontal/>运动控制<span className={'badge push '+(enabled?'amber':'')}>{enabled?<UnlockKeyhole/>:<LockKeyhole/>}{enabled?'已使能':'只读'}</span></h2>
     <div className="switcher">{(['底盘','机械臂','末端','夹爪'] as Tool[]).map(t=><button className={tool===t?'selected':''} key={t} disabled={locked} onClick={()=>p.onTool(t)}>{t}</button>)}</div>
@@ -107,7 +114,7 @@ export function Controls(p:Props) {
           if(distance&&(d==='turn_left'||d==='turn_right'))return null
           return <button key={d} title={directionNames[d]} aria-label={directionNames[d]}
             disabled={halt?!enabled:!canMove||(distance&&!valid)}
-            className={[(halt?'halt':p.dir===d||s?.data.step.active&&s.data.step.dir===d?'pushed':''),d].join(' ')}
+            className={[(halt?'halt':p.dir===d||s?.data.step.status==='running'&&s.data.step.dir===d?'pushed':''),d].join(' ')}
             onPointerDown={e=>{
               if(e.button!==0||!e.isPrimary)return
               if(halt){p.stop();return}
@@ -151,7 +158,7 @@ export function Controls(p:Props) {
     </>}
     <div className="enable-zone">
       <MotionProgress s={s} tool={tool} distance={distance} side={side}/>
-      <p className={s?.reason?'caution':''}>{hint}</p>
+      <p className={s?.reason||brakeRequested?'caution':''}>{hint}</p>
       {enabled?<button className="btn danger-light" onClick={p.stop}><LockKeyhole/>停止并释放控制</button>:
         <button className="btn primary" disabled={!p.canEnable} onClick={p.onEnable}><UnlockKeyhole/>{p.demo?'使能模拟控制':'申请控制并使能'}</button>}
     </div>
