@@ -33,13 +33,17 @@ function MotionProgress({s,tool,distance,side}:Pick<Props,'tool'|'distance'|'sid
   const current=tool==='底盘'&&distance?step:tool==='机械臂'&&side===jog.arm?jog:
     tool==='末端'&&side===ee.arm?ee:null
   if(!current||current.status==='idle')return null
+  const eeLabel=`${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()}`
+  if(current===ee&&ee.status==='planning')return <div className="motion-progress">
+    <span>{eeLabel} · {ee.mm} mm</span><strong>规划中</strong>
+  </div>
   const amount=Math.round(current.progress*100)
   const result=current.status==='holding'?'等待停稳':current.status==='incomplete'?(current===step?'距离偏差':'未到位'):
     current.active?amount+'%':current===ee?'轴向到位':'已完成'
   const jointTravel=jog.traveled_deg==null?'':fmt(jog.traveled_deg,2)+'° / '
   const label=current===step?`${directionNames[step.dir!]} · 估算 ${fmt(step.traveled_mm)} / ${step.mm} mm`:
     current===jog?`${jog.arm==='left'?'左':'右'}臂 J${jog.joint} · ${jointTravel}${jog.delta_deg}°`:
-    `${ee.arm==='left'?'左':'右'}臂末端 ${ee.axis?.toUpperCase()} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
+    `${eeLabel} · ${fmt(ee.displacement_mm,2)} / ${ee.mm} mm`
   return <div className="motion-progress">
     <span>{label}</span><strong>{result}</strong>
     {current===ee&&ee.lateral_mm!=null&&<span className="offset-reading">侧偏 {fmt(ee.lateral_mm,2)} mm</span>}
@@ -95,7 +99,8 @@ export function Controls(p:Props) {
   const i=speedLevels.indexOf(p.speed)
   const brakeRequested=enabled&&s?.data.state.brake_requested
   const hint=!s?'连接机器人或进入模拟练习后可使能。':s.reason||
-    (p.busy?'执行中，按 Esc 可中止并释放控制。':
+    (s.data.ee_step.status==='planning'?'正在规划并复核轨迹，按 Esc 可停止控制。':
+     p.busy?'执行中，按 Esc 可中止并释放控制。':
      blocked&&fresh(s,'chassis')&&!chassisStationary(s)?'请等待底盘停稳再执行单步。':
      blocked&&!waitingReference?'等待有效的步进反馈，请检查设备诊断。':
      !enabled?'使能将释放底盘刹车，请先确认周围安全。':

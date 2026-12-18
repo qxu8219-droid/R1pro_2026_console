@@ -11,7 +11,7 @@ export type Travel = {op:'step', dir:Translation, mm:number, speed:number}
 export type EndMove = {op:'ee', arm:Side, axis:Axis, mm:number}
 export type JointMove = {op:'jog',arm:Side,joint:number,delta:number}
 export type StepOp = 'step'|'ee'|'jog'|'grip'
-type Motion = {active:boolean,status:'idle'|'running'|'holding'|'incomplete'|'done',progress:number}
+type Motion = {active:boolean,status:'idle'|'planning'|'running'|'holding'|'incomplete'|'done',progress:number}
 type Bounds = [number,number][]
 export type Command = {op:'arm'} | {op:'stop'} | {op:'pulse',dir:Direction,speed:number} |
   Travel | EndMove | JointMove | {op:'grip',arm:Side,delta:number}

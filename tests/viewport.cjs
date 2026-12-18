@@ -316,7 +316,42 @@ async function main(){
     assert.equal(await calls('stop'),0)
     assert.ok(await page.getByRole('button',{name:'上',exact:true}).isEnabled())
     await expiresIn(4200)
-    await click('上')
+    async function planUp(){
+      await click('上')
+      await page.evaluate(()=>{
+        const f=window.fixture
+        f.status.data.ee_step={active:true,status:'planning',arm:'left',axis:'z',mm:5,
+          progress:0,displacement_mm:0,lateral_mm:0,reason:'',reference_ready:{left:false,right:true}}
+        f.send()
+      })
+      await feedback.getByText('规划中',{exact:true}).waitFor()
+    }
+    await planUp()
+    const planningCount=await calls('ee')
+    const planningPulse=await calls('pulse')
+    assert.match(await feedback.innerText(),/左臂末端 Z.*5 mm/)
+    assert.doesNotMatch(await feedback.innerText(),/侧偏|0%|到位/)
+    assert.equal(await feedback.locator('progress').count(),0)
+    assert.equal(await waitingReference.count(),0)
+    assert.equal(await eeControls.locator('.axis-buttons button:disabled').count(),6)
+    assert.ok(await button('底盘').isDisabled())
+    assert.ok(await button('停止并释放控制').isEnabled())
+    await elapse(160)
+    const pulses=await page.evaluate(n=>window.fixture.commands.filter(c=>c.op==='pulse').slice(n),planningPulse)
+    assert.ok(pulses.length>0&&pulses.every(c=>c.dir==='stop'))
+    await page.evaluate(()=>{
+      const f=window.fixture
+      const {stamp}=f.commands.findLast(c=>c.op==='ee')
+      f.status.data.ee_step={active:false,status:'idle',progress:0,reason:''}
+      f.send()
+      f.notice('warn','末端请求未执行 · 求解超时','plan_rejected','ee',stamp)
+    })
+    assert.match(await reason(),/求解超时/)
+    await expiresIn()
+    assert.equal(await calls('stop'),0)
+    assert.equal(await calls('ee'),planningCount)
+    assert.ok(await button('上').isEnabled())
+    await planUp()
     assert.equal(await page.getByRole('alert').count(),0,'the next request clears the old rejection')
     // A live tracking warning is neither a rejected plan nor a safety stop.
     await page.evaluate(()=>{
@@ -448,6 +483,16 @@ async function main(){
     assert.match(await reason(),/替换提示/)
     await expiresIn()
     await arm()
+    await planUp()
+    await page.keyboard.press('Escape')
+    assert.equal(await calls('stop'),3,'Esc must still cancel during planning')
+    await page.evaluate(()=>{
+      const f=window.fixture
+      f.status.data.ee_step={active:false,status:'idle',progress:0,reason:''}
+      f.arm(false)
+    })
+    await page.getByText('只读',{exact:true}).waitFor()
+    await arm()
     await click('上')
     await page.evaluate(()=>{
       const f=window.fixture
@@ -458,7 +503,7 @@ async function main(){
     })
     await page.evaluate(()=>window.fixture.notice('warn','普通提示'))
     await elapse(800)
-    assert.equal(await calls('stop'),3,'warnings cannot dismiss the motion watchdog')
+    assert.equal(await calls('stop'),4,'warnings cannot dismiss the motion watchdog')
     assert.match(await reason(),/未收到运动确认/)
     await page.evaluate(()=>window.fixture.end('远端进程退出'))
     await page.getByText('未连接',{exact:true}).waitFor()
