@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {ArrowDown,ArrowLeft,ArrowRight,ArrowUp,RotateCcw,RotateCw,LockKeyhole,UnlockKeyhole,Square,SlidersHorizontal,Minus,Plus,Keyboard,ChevronsLeftRight,ChevronsRightLeft} from 'lucide-react'
-import {angular,chassisStationary,degrees,directionNames,fmt,fresh,speedLevels,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis} from './protocol'
+import {angular,chassisStationary,degrees,directionNames,fmt,fresh,speedLevels,withinLimits,precisionReady,type Direction,type Command,type Side,type Status,type Axis,type PausePhase} from './protocol'
 
 const pad=[
   ['q','turn_left', RotateCcw],['w','forward',ArrowUp],['e','turn_right',RotateCw],
@@ -10,7 +10,7 @@ const pad=[
 export const bindings = Object.fromEntries(pad.filter(row=>row[0]).map(([key,dir])=>[key,dir])) as Record<string,Direction>
 export type Tool='底盘'|'机械臂'|'末端'|'夹爪'
 type Props={
-  status:Status|null,demo:boolean,dir:Direction,speed:number,canEnable:boolean,busy:boolean,
+  status:Status|null,demo:boolean,dir:Direction,speed:number,canEnable:boolean,busy:boolean,pausePhase:PausePhase|null,
   onSpeed:(s:number)=>void,onPress:(d:Direction,id:string)=>void,onRelease:(id:string)=>void,onEnable:()=>void,
   stop:()=>void,onStep:(cmd:Command)=>void,tool:Tool,onTool:(t:Tool)=>void,
   side:Side,onSide:(s:Side)=>void,distance:boolean,onDistance:(v:boolean)=>void
@@ -70,7 +70,7 @@ function EndEffector({s,side,canMove,onStep,disabled,waitingReference}:{
     <div className="xyz">{axes.map(([axis],i)=><div key={axis}>
       <span>{axis.toUpperCase()}</span>{supported?fmt(measured.pos[i]*1000):'—'}</div>)}</div>
     <Millimetres label="位移步长" min={1} max={20} value={input} change={setInput} disabled={disabled}/>
-    <div className="axis-buttons">{axes.map(([axis,positive,negative])=>
+    <div className="axis-buttons" key={disabled?'locked':'ready'}>{axes.map(([axis,positive,negative])=>
       <div key={axis}>
         <button disabled={!canMove||!valid||!supported||!!reason} onClick={()=>move(axis,-1)}><Minus/>{negative}</button>
         <strong>{axis.toUpperCase()}</strong>
@@ -90,6 +90,9 @@ export function Controls(p:Props) {
   const valid=Number.isInteger(mm)&&mm>=10&&mm<=300
   const enabled=!!s?.enabled
   const locked=p.dir!=='stop'||p.busy
+  // Replace the action buttons across a pause. Otherwise a mouse-up after
+  // recovery can activate a button originally pressed before the pause.
+  const actionKey=p.pausePhase?'paused':'ready'
   const precision=tool==='机械臂'?'jog':tool==='末端'?'ee':tool==='夹爪'?'grip':distance?'step':null
   const blocked=!!s&&!!precision&&!precisionReady(s,precision,side)
   const waitingReference=precision==='ee'&&!locked&&s?.data.ee_step.reference_ready?.[side]===false
@@ -98,15 +101,17 @@ export function Controls(p:Props) {
   const gripPos=fresh(s,'gripper_'+side)?s?.data.feedback[`gripper_${side}`].pos:null
   const i=speedLevels.indexOf(p.speed)
   const brakeRequested=enabled&&s?.data.state.brake_requested
-  const hint=!s?'连接机器人或进入模拟练习后可使能。':s.reason||
+  const hint=!s?'连接机器人或进入模拟练习后可使能。':
+    p.pausePhase==='requested'?'已请求暂停，等待机器人确认。请现场检查是否停稳。':
+    p.pausePhase==='confirmed'?'控制权保留，等待停稳和通信恢复。':s.reason||
     (s.data.ee_step.status==='planning'?'正在规划并复核轨迹，按 Esc 可停止控制。':
      p.busy?'执行中，按 Esc 可中止并释放控制。':
      blocked&&fresh(s,'chassis')&&!chassisStationary(s)?'请等待底盘停稳再执行单步。':
      blocked&&!waitingReference?'等待有效的步进反馈，请检查设备诊断。':
      !enabled?'使能将释放底盘刹车，请先确认周围安全。':
-     brakeRequested?'已请求制动，下次底盘运动将松闸。':'按 Esc 或切出窗口将停控并释放控制权。')
+     brakeRequested?'已请求制动，下次底盘运动将松闸。':p.demo?'按 Esc 或切出窗口将停止模拟控制。':'切出窗口将暂停运动，按 Esc 停止并释放控制。')
   return <section className="panel controls side-panel">
-    <h2><SlidersHorizontal/>运动控制<span className={'badge push '+(enabled?'amber':'')}>{enabled?<UnlockKeyhole/>:<LockKeyhole/>}{enabled?'已使能':'只读'}</span></h2>
+    <h2><SlidersHorizontal/>运动控制<span className={'badge push '+(enabled?'amber':'')}>{enabled&&!p.pausePhase?<UnlockKeyhole/>:<LockKeyhole/>}{p.pausePhase==='requested'?'暂停中':p.pausePhase?'已暂停':enabled?'已使能':'只读'}</span></h2>
     <div className="switcher">{(['底盘','机械臂','末端','夹爪'] as Tool[]).map(t=><button className={tool===t?'selected':''} key={t} disabled={locked} onClick={()=>p.onTool(t)}>{t}</button>)}</div>
     {tool==='底盘'? <div className={'drive'+(distance?' distance':'')}>
       <div className="drive-mode">{['按住移动','距离步进'].map((v,k)=>
@@ -115,13 +120,13 @@ export function Controls(p:Props) {
       <div className="choices">{speedLevels.map((v,k)=><button key={v} disabled={locked} className={i===k?'selected':''} onClick={()=>p.onSpeed(v)}>{['低速','中速','高速'][k]}</button>)}</div>
       {distance?<Millimetres label="目标距离" value={input} change={setInput} min={10} max={300} disabled={locked}/>:
         <div className="muted rotation">转动速度 <span>{fmt(angular[i],2)} rad/s</span></div>}
-      <div className="pad">
+      <div className="pad" key={actionKey}>
         {pad.map(([k,d,Icon])=>{
           const halt=d==='stop'
           if(distance&&(d==='turn_left'||d==='turn_right'))return null
           return <button key={d} title={directionNames[d]} aria-label={directionNames[d]}
             disabled={halt?!enabled:!canMove||(distance&&!valid)}
-            className={[(halt?'halt':p.dir===d||s?.data.step.status==='running'&&s.data.step.dir===d?'pushed':''),d].join(' ')}
+            className={[(halt?'halt':!p.pausePhase&&(p.dir===d||s?.data.step.status==='running'&&s.data.step.dir===d)?'pushed':''),d].join(' ')}
             onPointerDown={e=>{
               if(e.button!==0||!e.isPrimary)return
               if(halt){p.stop();return}
@@ -150,7 +155,7 @@ export function Controls(p:Props) {
         <div className="joint-grid">{Array.from({length:7},(_,j)=><button key={j} disabled={locked} className={joint===j+1?'selected':''} onClick={()=>setJoint(j+1)}>J{j+1} <strong>{arm?fmt(degrees(arm[j]))+'°':'—'}</strong></button>)}</div>
         <div className="small-heading">单次步进</div>
         <Choice values={[1,2,5]} step={step} unit="°" onChange={setStep} disabled={locked}/>
-        <div className="step">{[-1,1].map(d=><button key={d} disabled={!canMove||!withinLimits(s,side,joint,d*step)}
+        <div className="step" key={actionKey}>{[-1,1].map(d=><button key={d} disabled={!canMove||!withinLimits(s,side,joint,d*step)}
           aria-label={`${side==='left'?'左':'右'}臂 J${joint} ${d<0?'减小':'增加'} ${step}°`}
           title={arm&&!withinLimits(s,side,joint,d*step)?'目标超出关节限位或限位缺失':undefined}
           onClick={()=>p.onStep({op:'jog',arm:side,joint,delta:d*step})}>{d<0?<Minus/>:<Plus/>} J{joint} · {step}°</button>)}</div>
@@ -159,13 +164,13 @@ export function Controls(p:Props) {
         <div className="grip-diagram"><i style={{transform:'translateX(-'+(gripPos??0)*0.44+'px)'}}/><i style={{transform:'translateX('+(gripPos??0)*0.44+'px)'}}/></div>
         <div className="small-heading">开度增量</div>
         <Choice values={[2,5,10]} step={grip} unit="%" onChange={setGrip} disabled={locked}/>
-        <div className="step">{[-1,1].map(d=><button key={d} disabled={!canMove||gripPos==null||(d<0?gripPos<.2:gripPos>99.8)} onClick={()=>p.onStep({op:'grip',arm:side,delta:d*grip})}>{d<0?<><ChevronsRightLeft/>闭合</>:<><ChevronsLeftRight/>张开</>} {grip}%</button>)}</div>
+        <div className="step" key={actionKey}>{[-1,1].map(d=><button key={d} disabled={!canMove||gripPos==null||(d<0?gripPos<.2:gripPos>99.8)} onClick={()=>p.onStep({op:'grip',arm:side,delta:d*grip})}>{d<0?<><ChevronsRightLeft/>闭合</>:<><ChevronsLeftRight/>张开</>} {grip}%</button>)}</div>
       </div>}
       {tool!=='末端'&&<div className="muted usage">{tool==='机械臂'?'单击执行一步 · 平滑加减速':'单击执行一步，请留意夹伤风险'}</div>}
     </>}
     <div className="enable-zone">
-      <MotionProgress s={s} tool={tool} distance={distance} side={side}/>
-      <p className={s?.reason||brakeRequested?'caution':''}>{hint}</p>
+      {!p.pausePhase&&<MotionProgress s={s} tool={tool} distance={distance} side={side}/>}
+      <p className={s?.reason||brakeRequested||p.pausePhase?'caution':''}>{hint}</p>
       {enabled?<button className="btn danger-light" onClick={p.stop}><LockKeyhole/>停止并释放控制</button>:
         <button className="btn primary" disabled={!p.canEnable} onClick={p.onEnable}><UnlockKeyhole/>{p.demo?'使能模拟控制':'申请控制并使能'}</button>}
     </div>

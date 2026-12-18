@@ -51,8 +51,18 @@ function mockRobot(status) {
     arm(enabled){
       status.enabled=enabled
       status.data.state.mode=enabled?'armed':'disarmed'
+      status.data.state.control_paused=false
       send()
     },
+    controlPaused(paused){
+      Object.assign(status.data.state,{control_paused:paused,brake_requested:true})
+      if(paused){
+        for(const key of ['step','ee_step','arm_jog'])status.data[key]={active:false,status:'idle',progress:0,reason:''}
+        status.data.grip={active:false}
+      }
+      send()
+    },
+    repeatStatus(){accept(structuredClone(status))},
     notice(level,message,code,op,stamp){accept({type:'event',level,message,code,op,stamp})},
     load(i){requests[i]({urdf,meshes:{'test.STL':vertices}})},
     fail(i){requests[i]({urdf:'<robot/>',meshes:{}})},
@@ -442,26 +452,165 @@ async function main(){
       f.pause()
     })
     await page.locator('.motion-progress').waitFor()
-    await elapse(680)
+    const controlHeld=page.getByText('控制权保留，等待停稳和通信恢复。',{exact:true})
+    const focus=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+    const blur=()=>page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+    const pauseState=value=>page.evaluate(value=>window.fixture.controlPaused(value),value)
+    const expectNeutral=async()=>{
+      const count=await calls('pulse')
+      await pauseState(true)
+      await controlHeld.waitFor()
+      assert.equal(await calls('pulse'),count+1)
+      assert.ok(await page.evaluate(()=>{
+        const f=window.fixture
+        const c=f.commands.findLast(c=>c.op==='pulse')
+        return c.dir==='stop'&&c.stamp===f.status.stamp
+      }),'only the new paused stamp authorizes a neutral heartbeat')
+      await page.evaluate(()=>window.fixture.repeatStatus())
+      assert.equal(await calls('pulse'),count+1,'a duplicate paused sample must not renew control')
+      await pauseState(false)
+      await page.getByText('已使能',{exact:true}).waitFor()
+    }
+
+    // Stale measurements must disappear while the lease may still be held.
+    await elapse(349)
+    assert.equal(await calls('pause'),0)
+    await elapse(1)
+    assert.equal(await calls('pause'),1)
+    await elapse(330)
     assert.equal(await page.locator('.motion-progress').count(),0)
     assert.equal(await page.locator('.system-end strong').textContent(),'—')
-    await page.evaluate(()=>{window.fixture.status.data.ee_step={active:false,status:'idle',progress:0}})
-    assert.equal(await calls('stop'),1)
+    assert.equal(await calls('pause'),1)
+    assert.equal(await calls('stop'),0)
     assert.match(await reason(),/反馈/)
-    assert.ok(await page.getByRole('button',{name:'申请控制并使能'}).isDisabled())
-    assert.equal(await page.getByText('未连接',{exact:true}).count(),0)
-    const afterStop=await calls('pulse')
+    assert.ok(await button('上').isDisabled())
+    assert.ok(await button('停止并释放控制').isEnabled())
+    const afterGap=await calls('pulse')
     await page.evaluate(()=>window.fixture.start()) // delayed enabled frames
     await elapse(210)
-    assert.equal(await calls('pulse'),afterStop)
-    assert.equal(await calls('stop'),1)
-    await page.evaluate(()=>window.fixture.arm(false))
-    await arm()
-    await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
-    await page.evaluate(()=>window.fixture.arm(false))
+    assert.equal(await calls('pulse'),afterGap)
+    assert.ok(await button('上').isDisabled())
+    await expectNeutral()
+    assert.ok(await button('上').isEnabled())
+    assert.equal(await calls('arm'),2)
+
+    // Blur invalidates the pending acknowledgement. The 700 ms timer must
+    // not release a paused owner, and no heartbeat may be sent in the background.
+    await click('上')
+    const requestedBeforeBlur=await calls('ee')
+    await blur()
+    assert.equal(await calls('pause'),2)
     assert.match(await reason(),/失焦/)
-    assert.equal(await calls('stop'),2)
+    const afterBlur=await calls('pulse')
+    await pauseState(true)
+    await elapse(850)
+    assert.equal(await calls('stop'),0)
+    assert.equal(await calls('pulse'),afterBlur)
+    await focus()
+    await expectNeutral()
+    assert.equal(await calls('ee'),requestedBeforeBlur)
+    await expiresIn(4150)
+
+    // A delayed mouse-up must not convert a pre-pause press into a new step.
+    const upBounds=await button('上').boundingBox()
+    await page.mouse.move(upBounds.x+12,upBounds.y+12)
+    await page.mouse.down()
+    await expectNeutral()
+    await page.mouse.up()
+    assert.equal(await calls('ee'),requestedBeforeBlur,'no button activation can span a pause')
+
+    // Leaving the control page with a key down discards its direction.
+    await click('底盘')
+    await click('按住移动')
+    const forwards=()=>page.evaluate(()=>window.fixture.commands.filter(c=>c.op==='pulse'&&c.dir==='forward').length)
+    await page.keyboard.down('w')
+    const beforeLeaving=await forwards()
+    assert.ok(beforeLeaving>0)
+    await click('设备诊断')
+    assert.equal(await calls('pause'),3)
+    const onDiagnostics=await calls('pulse')
+    await pauseState(true)
+    await page.locator('header').getByText('控制已暂停',{exact:true}).waitFor()
+    await page.locator('.diagnostics').getByText('已暂停，控制权保留',{exact:true}).waitFor()
+    await click('操作记录')
+    await elapse(500)
+    assert.equal(await calls('pause'),3,'switching between inactive tabs keeps a single pause')
+    assert.equal(await calls('pulse'),onDiagnostics)
+    await click('操控台')
+    await pauseState(false) // no foreground paused sample yet
+    assert.ok(await button('前进').isDisabled())
+    await expectNeutral()
+    await page.keyboard.down('w') // repeat while held
+    await elapse(200)
+    assert.equal(await forwards(),beforeLeaving)
+    await page.keyboard.up('w')
+    await page.keyboard.press('w')
+    assert.equal(await forwards(),beforeLeaving+1)
+    assert.equal(await calls('arm'),2)
+
+    // A telemetry gap ending right at the pause threshold cannot revive
+    // a held direction even when the new status arrives before the next tick.
+    await page.keyboard.down('w')
+    await page.evaluate(()=>{window.fixture.send();window.fixture.pause()})
+    await elapse(350)
+    const beforeReturn=await forwards()
+    await page.evaluate(()=>window.fixture.start())
+    assert.equal(await calls('pause'),4)
+    await elapse(160)
+    assert.ok(await button('前进').isDisabled())
+    await expectNeutral()
+    await elapse(200)
+    assert.equal(await forwards(),beforeReturn)
+    await page.keyboard.up('w')
+
+    // A pause initiated by the guard itself also clears the held direction.
+    await page.keyboard.down('w')
+    const unsolicited=await forwards()
+    await expectNeutral()
+    await elapse(200)
+    assert.equal(await forwards(),unsolicited)
+    await page.keyboard.up('w')
+
+    const hidden=value=>page.evaluate(value=>{
+      if(value)Object.defineProperty(document,'hidden',{configurable:true,value:true})
+      else delete document.hidden
+      document.dispatchEvent(new Event('visibilitychange'))
+    },value)
+    await hidden(true)
+    assert.equal(await calls('pause'),5)
+    const whenHidden=await calls('pulse')
+    await pauseState(true)
+    await elapse(200)
+    assert.equal(await calls('pulse'),whenHidden)
+    await hidden(false)
+    await expectNeutral()
+
+    // Native pause already sent. Explicit stop must supersede it and keep
+    // queued enabled frames from resuming the previous session.
+    await page.evaluate(()=>window.fixture.notice('warn','窗口最小化','native_pause'))
+    await blur()
+    assert.equal(await calls('pause'),5)
+    assert.ok(await button('前进').isDisabled())
+    await pauseState(true)
+    assert.match(await reason(),/窗口最小化/)
     await expiresIn()
+    assert.ok(await button('前进').isDisabled(),'the notice timer cannot release the paused controls')
+    await click('停止并释放控制')
+    assert.equal(await calls('stop'),1)
+    await focus()
+    const afterStop=await calls('pulse')
+    await elapse(210)
+    assert.equal(await calls('pulse'),afterStop)
+    await page.evaluate(()=>window.fixture.arm(false))
+
+    // An unconfirmed enable must still be cancelled, never paused.
+    await click('申请控制并使能')
+    await page.locator('dialog input').check()
+    await click('确认并使能')
+    await blur()
+    assert.equal(await calls('stop'),2)
+    await page.evaluate(()=>window.fixture.arm(false))
+    await focus()
     await arm()
     await page.evaluate(()=>{
       window.fixture.notice('warn','系统锁屏','native_stop')
@@ -470,7 +619,9 @@ async function main(){
     })
     assert.equal(await calls('stop'),2,'the main process already stopped on lock')
     assert.match(await reason(),/系统锁屏/)
+    await focus()
     await expiresIn()
+    await click('末端')
     // A repeated message is a new notice. Old timers must not hide it.
     const warn=message=>page.evaluate(text=>window.fixture.notice('warn',text),message)
     await warn('重复提示')
@@ -503,8 +654,12 @@ async function main(){
     })
     await page.evaluate(()=>window.fixture.notice('warn','普通提示'))
     await elapse(800)
-    assert.equal(await calls('stop'),4,'warnings cannot dismiss the motion watchdog')
+    assert.equal(await calls('pause'),6,'warnings cannot dismiss the motion watchdog')
+    assert.equal(await calls('stop'),3)
     assert.match(await reason(),/未收到运动确认/)
+    assert.ok(await button('上').isDisabled())
+    await elapse(500)
+    assert.ok(await button('上').isDisabled(),'delayed enabled frames cannot lift the pause')
     await page.evaluate(()=>window.fixture.end('远端进程退出'))
     await page.getByText('未连接',{exact:true}).waitFor()
     assert.match(await reason(),/SSH.*断开/)
@@ -518,7 +673,7 @@ async function main(){
     await click('关闭通知')
     assert.equal(await page.getByRole('alert').count(),0)
     assert.deepEqual(errors,[])
-    console.log('PASS · model, camera, notices, holding, incomplete, telemetry gap, focus stop and SSH teardown')
+    console.log('PASS · model, camera, notices, holding, pause handshake, stale input, manual stop and SSH teardown')
   } finally {
     await app.close()
     fs.rmSync(profile,{recursive:true,force:true})

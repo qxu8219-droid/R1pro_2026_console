@@ -13,7 +13,8 @@ export type JointMove = {op:'jog',arm:Side,joint:number,delta:number}
 export type StepOp = 'step'|'ee'|'jog'|'grip'
 type Motion = {active:boolean,status:'idle'|'planning'|'running'|'holding'|'incomplete'|'done',progress:number}
 type Bounds = [number,number][]
-export type Command = {op:'arm'} | {op:'stop'} | {op:'pulse',dir:Direction,speed:number} |
+export type PausePhase = 'requested'|'confirmed'
+export type Command = {op:'arm'} | {op:'stop'} | {op:'pause'} | {op:'pulse',dir:Direction,speed:number} |
   Travel | EndMove | JointMove | {op:'grip',arm:Side,delta:number}
 export type Status = {
   exercise?:{cmd:Travel|EndMove|JointMove, start:number, duration:number, from:number},
@@ -21,7 +22,8 @@ export type Status = {
   enabled:boolean, reason:string,
   data:{
     version:string, dry_run:boolean, t:number,
-    state:{mode:string,brake_engaged:boolean|null,brake_requested?:boolean,has_owner:boolean,is_owner:boolean,armed_elapsed_s:number|null},
+    state:{mode:string,brake_engaged:boolean|null,brake_requested?:boolean,control_paused?:boolean,
+      has_owner:boolean,is_owner:boolean,armed_elapsed_s:number|null},
     ros:{online:boolean,control_ready:boolean,feedback_age_s: Record<string,number|null>},
     feedback:{
       bms:{soc:number,voltage:number,current:number},
@@ -40,7 +42,7 @@ export type Status = {
   }
 }
 export type Notice = Status | {type:'closed',reason:string} |
-  {type:'event',level:Level,message:string,code?:'plan_rejected'|'native_stop'|'stop_unconfirmed',op?:StepOp,stamp?:number}
+  {type:'event',level:Level,message:string,code?:'plan_rejected'|'native_pause'|'native_stop'|'stop_unconfirmed',op?:StepOp,stamp?:number}
 declare global {
   interface Window { robot?: {
     defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,
@@ -74,14 +76,14 @@ export function jointData(s:Status|null, group:Group) {
   return fresh(s,'arm_'+group)?s.data.feedback[`arm_${group}`].pos:null
 }
 export function motionBusy(s:Status|null) {
-  return !!s && (s.data.step.active || s.data.ee_step.active || s.data.arm_jog.active || s.data.grip.active)
+  return !!s && (s.data.state.control_paused===true || s.data.step.active || s.data.ee_step.active || s.data.arm_jog.active || s.data.grip.active)
 }
 export function chassisStationary(s:Status|null) {
   const v=s?.data.feedback.chassis
   return !!v && [v.vx,v.vy,v.wz].every(value=>Number.isFinite(value)&&Math.abs(value)<.01)
 }
 export function precisionReady(s:Status|null, op:StepOp, side:Side) {
-  if(!s)return false
+  if(!s||s.data.state.control_paused)return false
   const age=(key:string)=>{
     const value=s.data.ros.feedback_age_s[key]
     return value!=null&&value>=0&&value<.1
@@ -145,7 +147,7 @@ function exerciseFrame(s:Status, now:number) {
 
 export function simulate(s:Status,c:Command,now=performance.now()):Status {
   const next=structuredClone(s), f=next.data.feedback
-  if(c.op==='arm'||c.op==='stop'){
+  if(c.op==='arm'||c.op==='stop'||c.op==='pause'){
     next.enabled=c.op==='arm'
     next.data.state={mode:next.enabled?'armed':'disarmed',has_owner:next.enabled,is_owner:next.enabled,brake_engaged:!next.enabled,armed_elapsed_s:null}
     f.chassis={vx:0,vy:0,wz:0}

@@ -120,3 +120,19 @@ test('Gripper exercise blocks other movement until its 1.5 second hold ends',()=
   assert.ok(!motionBusy(simulate(s,pulse,1510)))
   assert.ok(!motionBusy(simulate(s,{op:'stop'},1000)))
 })
+
+test('A paused controller retains ownership without accepting motion',()=>{
+  const {precisionReady}=require('../src/protocol.ts')
+  const s=start()
+  Object.assign(s.data.state,{control_paused:true,brake_requested:true})
+  assert.ok(motionBusy(s))
+  for(const op of ['step','grip','ee','jog'])assert.equal(precisionReady(s,op,'left'),false)
+  s.data.state.control_paused=false
+  assert.ok(!motionBusy(s))
+  assert.ok(precisionReady(s,'step','left'))
+  // The local practice mode still stops when leaving the controls.
+  const moving=simulate(start(),{...pulse,dir:'forward'},0)
+  const stopped=simulate(moving,{op:'pause'},10)
+  assert.equal(stopped.enabled,false)
+  assert.equal(stopped.data.feedback.chassis.vx,0)
+})

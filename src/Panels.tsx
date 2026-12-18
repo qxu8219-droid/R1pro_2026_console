@@ -1,7 +1,7 @@
 import {Activity, BatteryFull, Box, Bot, Cable, CheckCircle2, ChevronRight, CircleAlert, Cpu, FileDown, Gauge, Lock, MonitorPlay, Move3d, Radio, Rotate3D, ShieldCheck, SlidersHorizontal, Wifi, X} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 import {JointFeedback} from './JointFeedback'
-import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type Group} from './protocol'
+import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type Group,type PausePhase} from './protocol'
 
 export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoints,onShowJoints}:{
   s:Status|null,host:string,demo:boolean,simulate:()=>void,diagnose:()=>void,
@@ -41,11 +41,12 @@ export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoin
   </aside>
 }
 
-export function Diagnostics({s,demo}:{s:Status|null,demo:boolean}){
-  const info=[['数据来源',!s?'未连接':demo?'本地模拟':'真机 · SSH'],['星海图 SDK',s?.sdk||'—'],['ROS 2',s?(s.data.ros.online?'在线':'离线'):'—'],['遥控器模式',s?.mode??'—'],['HDAS 诊断',s?.hdas==null?'无反馈':s.hdas===0?'正常':'异常 · '+s.hdas],['底盘故障',fresh(s,'faults')?s?.data.feedback.faults.active.length+' 项':'无反馈'],['控制权限',s?.enabled?'本机已使能':'只读']]
+export function Diagnostics({s,demo,pausePhase}:{s:Status|null,demo:boolean,pausePhase:PausePhase|null}){
+  const control=pausePhase==='requested'?'等待暂停确认':pausePhase?'已暂停，控制权保留':s?.enabled?'本机已使能':'只读'
+  const info=[['数据来源',!s?'未连接':demo?'本地模拟':'真机 · SSH'],['星海图 SDK',s?.sdk||'—'],['ROS 2',s?(s.data.ros.online?'在线':'离线'):'—'],['遥控器模式',s?.mode??'—'],['HDAS 诊断',s?.hdas==null?'无反馈':s.hdas===0?'正常':'异常 · '+s.hdas],['底盘故障',fresh(s,'faults')?s?.data.feedback.faults.active.length+' 项':'无反馈'],['控制权限',control]]
   return <div className="diagnostics">
     <section className="panel side-panel"><h2><ShieldCheck/>控制条件</h2>
-      <div className="diagnostic-note">{!s?'连接机器人后开始检查。':s.reason|| (s.enabled?'本机已使能，离开操控台将停控。':'反馈检查通过。使能前仍需确认现场安全。')}</div>
+      <div className="diagnostic-note">{!s?'连接机器人后开始检查。':s.reason|| (s.enabled?'返回操控台后须重新发出动作，按 Esc 可停止并释放控制。':'反馈检查通过。使能前仍需确认现场安全。')}</div>
       {info.map(([name,val])=><div className="detail" key={name}>{name}<b>{val}</b></div>)}
       <p className="muted">控制权仅在桌面端之间互斥。请先退出其他遥操作或导航任务。</p>
     </section>
