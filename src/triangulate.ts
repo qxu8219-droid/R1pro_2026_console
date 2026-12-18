@@ -39,3 +39,12 @@ export function triangulate(geometry:Geometry, clicks:Pixel[]):XYZ {
   }
   return target
 }
+
+export type PointQuery={mode:'auto',seed?:CameraId|Pixel}|{mode:'manual',clicks:Pixel[]}
+export type PointMatch={target:XYZ,marks:Pixel[]}
+
+// The marker positions and XYZ always belong to the same measurement.
+export function locate(geometry:Geometry & {feature:(seed?:CameraId|Pixel)=>PointMatch},query:PointQuery):PointMatch {
+  if(query.mode==='auto')return geometry.feature(query.seed)
+  return {target:triangulate(geometry,query.clicks),marks:query.clicks}
+}

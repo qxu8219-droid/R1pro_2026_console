@@ -1,8 +1,8 @@
 import {PointMatcher} from './pointMatcher'
-import {triangulate, type Pixel} from './triangulate'
+import {locate, type PointQuery} from './triangulate'
 import type {CameraId,Snapshot} from './protocol'
 
-type Request={frame:Snapshot}|{clicks:Pixel[]}
+type Request={frame:Snapshot}|PointQuery
 let matcher:PointMatcher|undefined
 
 // Decode once, locally. The JPEG displayed in the tile is also the source
@@ -40,9 +40,7 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
       return
     }
     if(!matcher)throw Error('图像尚未准备好')
-    const [p]=data.clicks
-    const target=data.clicks.length===1?matcher.point(p.camera,p.u,p.v):triangulate(matcher,data.clicks)
-    self.postMessage({target})
+    self.postMessage(locate(matcher,data))
   }catch(error){
     self.postMessage({error:error instanceof Error?error.message:'无法计算测量结果'})
   }

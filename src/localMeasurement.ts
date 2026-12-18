@@ -1,7 +1,7 @@
-import type {Snapshot,XYZ} from './protocol'
-import type {Pixel} from './triangulate'
+import type {Snapshot} from './protocol'
+import type {PointQuery,PointMatch} from './triangulate'
 
-type Reply={ready?:boolean,target?:XYZ,error?:string}
+type Reply={ready?:boolean,error?:string} & Partial<PointMatch>
 
 // One worker per capture. Only one request per worker may be in flight.
 // A late result cannot enter a replacement worker or revive a cleared point.
@@ -15,7 +15,7 @@ export class LocalMeasurement {
     this.worker.onerror=()=>this.dispose()
     this.worker.onmessageerror=()=>this.dispose()
   }
-  private request(message:{frame:Snapshot}|{clicks:Pixel[]}){
+  private request(message:{frame:Snapshot}|PointQuery){
     return new Promise<Reply>((resolve,reject)=>{
       if(this.stopped||this.finish)return reject(Error('本地测量不可用，请重试'))
       this.finish=reply=>{
@@ -30,10 +30,12 @@ export class LocalMeasurement {
     const reply=await this.request({frame})
     if(!reply.ready)throw Error('相机图像解码失败')
   }
-  async point(clicks:Pixel[]){
-    const {target}=await this.request({clicks})
-    if(!target||target.length!==3||!target.every(Number.isFinite))throw Error('无法定位选点')
-    return target
+  async point(query:PointQuery):Promise<PointMatch>{
+    const {target,marks}=await this.request(query)
+    if(!target||target.length!==3||!target.every(Number.isFinite)||
+        !marks||marks.length<2||marks.length>4||new Set(marks.map(m=>m.camera)).size!==marks.length||
+        marks.some(m=>!Number.isFinite(m.u)||!Number.isFinite(m.v)))throw Error('未找到可靠的共视特征')
+    return {target,marks}
   }
   dispose(){
     this.stopped=true
