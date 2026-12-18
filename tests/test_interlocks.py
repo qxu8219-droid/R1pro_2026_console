@@ -53,7 +53,8 @@ class InterlockTests(unittest.TestCase):
               patch.object(guard, "Bridge", create=True) as bridge,
               patch.object(guard, "Guard"), patch.object(guard, "run"),
               patch.object(guard, "read_text", return_value=""),
-              patch("signal.signal"), patch("os.set_blocking")):
+              # Windows packaging tests do not have the robot's POSIX signals.
+              patch.object(guard, "signal"), patch("os.set_blocking", create=True)):
             def start_observer():
                 change.assert_called_once_with(.0005)
                 return Mock()
