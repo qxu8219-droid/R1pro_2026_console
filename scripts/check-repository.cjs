@@ -13,7 +13,7 @@ function subject(title) {
   assert.match(title, /^(feat|fix|docs|chore|test|ci|build|refactor|perf|style|revert)(\([a-zA-Z0-9_.-]+\))?!?: \S.+$/, '提交和 PR 标题须使用 Conventional Commits')
 }
 function inspect(path, bytes) {
-  const forbidden = /(^|\/)(node_modules|dist|release|\.env[^/]*|\.ssh|\.venv|logs|recordings|snapshots|\.local|configs\/local|robot\.json|id_rsa|id_ed25519|pose-replay\.png)(\/|$)|\.(?:local\.(?:json|ya?ml)|keystore|mobileprovision|pem|key|p12|ppk|pfx|bag|db3|mcap|urdf|stl|log|zip|exe|deb|appimage|dmg|mp4|avi|mov|webm|jpe?g|webp|gif)$/i
+  const forbidden = /(^|\/)(node_modules|dist|release|\.env[^/]*|\.ssh|\.venv|logs|recordings|snapshots|\.local|configs\/local|robot\.json|camera_calibration\.json|id_rsa|id_ed25519|pose-replay\.png)(\/|$)|\.(?:local\.(?:json|ya?ml)|keystore|mobileprovision|pem|key|p12|ppk|pfx|bag|db3|mcap|urdf|stl|log|zip|exe|deb|appimage|dmg|mp4|avi|mov|webm|jpe?g|webp|gif)$/i
   assert(!/(^|\/)r1-console-\d+\.txt$/i.test(path), '禁止提交导出的控制台记录 · '+path)
   assert(!forbidden.test(path), '禁止提交本地配置、资产或产物 · '+path)
   assert(bytes.length <= 2*1024*1024, '超过 2 MiB，请单独交付 · '+path)

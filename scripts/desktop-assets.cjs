@@ -56,7 +56,7 @@ function source(tag) {
 function checkArchive(entries) {
   for (const name of entries) {
     assert.match(name, /^(package\.json|bridge\/[^/]+\.py|desktop\/[^/]+\.cjs|dist\/index\.html|dist\/assets\/[^/]+\.(js|css)|node_modules\/.+)$/)
-    assert.doesNotMatch(name, /(^|\/)(\.\.|robot\.json|\.env.*|id_rsa|id_ed25519)$|\.(pem|key|pfx|stl|urdf|mcap|bag|db3|log|node)$/i)
+    assert.doesNotMatch(name, /(^|\/)(\.\.|robot\.json|camera_calibration\.json|\.env.*|id_rsa|id_ed25519)$|\.(pem|key|pfx|stl|urdf|mcap|bag|db3|log|node)$/i)
   }
   for (const required of ['package.json','desktop/main.cjs','desktop/preload.cjs','desktop/transport.cjs',
     'bridge/guard.py','dist/index.html','node_modules/ssh2/package.json']) {

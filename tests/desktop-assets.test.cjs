@@ -46,7 +46,7 @@ test('reject unexpected, local and raw device files inside the application', () 
   const base = ['package.json', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/transport.cjs',
     'bridge/guard.py', 'dist/index.html', 'node_modules/ssh2/package.json']
   checkArchive(base)
-  for (const file of ['configs/local/robot.json','dist/robot.json','desktop/key.pem','dist/mesh.stl','bridge/camera.jpg']) {
+  for (const file of ['configs/local/robot.json','node_modules/example/camera_calibration.json','dist/robot.json','desktop/key.pem','dist/mesh.stl','bridge/camera.jpg']) {
     assert.throws(() => checkArchive([...base, file]))
   }
   assert.throws(() => checkArchive(base.slice(1)))

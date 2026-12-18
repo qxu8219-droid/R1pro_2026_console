@@ -10,6 +10,7 @@ __pycache__/
 # Site-specific robot profiles, credentials and operator data
 /configs/local/
 /robot.json
+camera_calibration.json
 /.ssh/
 *.key
 *.pem
