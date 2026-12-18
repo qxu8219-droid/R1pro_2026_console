@@ -103,6 +103,8 @@ class _CaptureWindow:
         self.history = {key: deque(maxlen=4 if key in self.decoders else 96)
                         for key in _CAPTURE_TOPICS}
         self.latest = {}
+        self.decoded = set()
+        self.saw_sync = False
         self.workers = workers
         self.jobs = {k: deque() for k in _VIEW_NAMES}
 
@@ -183,6 +185,7 @@ class _CaptureWindow:
     def views(self, now):
         self._collect()
         frames = {key: self.history[key] for key in _VIEW_NAMES}
+        self.decoded.update(k for k, entries in frames.items() if entries)
         if not all(frames.values()):
             return None
         # Each possible newest exposure defines one interval. Pick the newest
@@ -202,10 +205,21 @@ class _CaptureWindow:
             else:
                 if now-start > _CAPTURE_AGE:
                     continue
+                self.saw_sync = True
                 pose = self._pose(start, end)
                 if pose:
                     return {k: _as_bgr(frame, self.sizes[k]) for k, frame in matched.items()}, pose
         return None
+
+    def timeout_reason(self):
+        labels = {"head_left": "头部左目", "head_right": "头部右目",
+                  "wrist_left": "左腕", "wrist_right": "右腕"}
+        missing = [labels[key] for key in _VIEW_NAMES if key not in self.decoded]
+        if missing:
+            return "测量取帧超时，未取得有效图像：" + "、".join(missing)
+        if not self.saw_sync:
+            return "测量取帧超时，未找到时间差在 10 ms 内的四路图像"
+        return "测量取帧超时，缺少拍摄时刻的稳定关节或底盘反馈"
 
 
 def _wait_for_capture(node, window, spin_once, cancelled=None):
@@ -219,7 +233,7 @@ def _wait_for_capture(node, window, spin_once, cancelled=None):
             if any(node.count_publishers(topic) != 1 for topic in _CAPTURE_TOPICS.values()):
                 raise ValueError("测量数据来源不唯一，请检查 ROS 话题")
             return result
-    raise ValueError("测量取帧超时，请确认机器人静止、四路相机和关节反馈同步")
+    raise ValueError(window.timeout_reason())
 
 
 def capture_views(sizes, cancelled=None):

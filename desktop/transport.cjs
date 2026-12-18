@@ -109,7 +109,10 @@ class RobotSession {
                 this.stamp = msg.stamp
                 this.enabled = !!msg.enabled
                 this.readOnly = msg.enabled===false && msg.data.state?.mode==='disarmed'
-                if (!this.readOnly) this.releaseSnapshot()
+                if (!this.readOnly) {
+                  this.stopCameraGrid()
+                  this.releaseSnapshot()
+                }
               } else if (msg.type !== 'event') continue
               this.send(msg)
             } catch { return this.close('反馈格式异常，请检查机器人服务') }
@@ -138,6 +141,7 @@ class RobotSession {
     if (this.closed || !this.stream?.writable || !validateCommand(cmd)) return false
     if (cmd.op==='arm') {
       this.readOnly = false
+      this.stopCameraGrid()
       this.releaseSnapshot()
     }
     return this.#transmit(cmd)
@@ -153,6 +157,7 @@ class RobotSession {
   close(reason) {
     if (this.closed) return
     this.releaseSnapshot()
+    this.stopCameraGrid()
     this.stopCamera()
     this.closed = true
     clearTimeout(this.timer)
@@ -201,6 +206,7 @@ class RobotSession {
     if (typeof id!=='string' || !/^[a-f0-9-]{36}$/.test(id)) return {error:'无效的快照请求'}
     if (this.closed || !this.readOnly || !this.stream) return {error:'请先进入只读状态'}
     if (!config) return {error:'请在 robot.json 同目录配置四路 camera_calibration.json 并重启'}
+    this.stopCameraGrid()
     this.stopCamera()
     this.releaseSnapshot()
     this.measurement = new Measurement(id)
@@ -217,54 +223,93 @@ class RobotSession {
       this.measurement = null
     }
   }
-  stopCamera() {
-    const old = this.feed
-    this.feed = null
-    if (old?.stream?.writable) old.stream.end()
-    if (old) clearTimeout(old.timeout)
+  // Both preview modes use the existing GStreamer/FFmpeg camera reader.
+  // One channel per view prevents delayed frames from crossing camera IDs.
+  #preview(id, grid) {
+    const feed = {id, at:performance.now(), image:null, closed:false}
+    feed.stop = () => {
+      if (feed.closed) return
+      feed.closed = true
+      feed.image = null
+      feed.retryAt = performance.now()+4000
+      if (feed.stream?.writable) feed.stream.end()
+    }
+    this.client.exec(commandFor('camera'), (err, stream) => {
+      if (err || this.closed || feed.closed) {
+        stream?.end()
+        return feed.stop()
+      }
+      feed.stream = stream
+      stream.stderr.resume()
+      let buf = ''
+      stream.setEncoding('ascii')
+      stream.on('data', chunk => {
+        if (feed.closed) return
+        buf += chunk
+        if (buf.length > 4*MAX) return feed.stop()
+        let end
+        while ((end = buf.indexOf('\n')) !== -1) {
+          const jpeg = buf.slice(0, end)
+          buf = buf.slice(end+1)
+          if (jpeg.startsWith('/9j/') && /^[a-zA-Z0-9+/=]+$/.test(jpeg)) {
+            feed.at = performance.now()
+            feed.image = 'data:image/jpeg;base64,' + jpeg
+          }
+        }
+      })
+      stream.on('error',feed.stop).on('close',feed.stop)
+      stream.write(JSON.stringify(grid ? {id,grid:true} : {id})+'\n')
+    })
+    return feed
   }
-  // One read-only ROS subscriber per selected camera. A new channel on switch
-  // keeps delayed frames from being labelled as a different camera.
+  stopCamera() {
+    clearTimeout(this.previewTimer)
+    this.feed?.stop()
+    this.feed = null
+  }
   camera(id) {
     if (!cameras.includes(id) || this.closed || !this.stream) {
       this.stopCamera()
       return null
     }
-    if (this.feed?.id !== id) {
+    this.stopCameraGrid()
+    if (this.feed?.id !== id || this.feed.closed) {
       this.stopCamera()
-      const feed = this.feed = {id, at:0, image:null}
-      this.client.exec(commandFor('camera'), (err, stream) => {
-        if (err || this.closed || this.feed !== feed) {
-          stream?.end()
-          if (feed === this.feed) this.stopCamera()
-          return
-        }
-        feed.stream = stream
-        stream.stderr.resume()
-        let buf = ''
-        stream.setEncoding('ascii')
-        stream.on('data', chunk => {
-          if (feed !== this.feed) return
-          buf += chunk
-          if (buf.length > 4*MAX) return this.stopCamera()
-          let end
-          while ((end = buf.indexOf('\n')) !== -1) {
-            const jpeg = buf.slice(0, end)
-            buf = buf.slice(end+1)
-            if (jpeg.startsWith('/9j/') && /^[a-zA-Z0-9+/=]+$/.test(jpeg)) {
-              feed.at = performance.now()
-              feed.image = 'data:image/jpeg;base64,' + jpeg
-            }
-          }
-        })
-        const clear = () => { if (feed === this.feed) this.stopCamera() }
-        stream.on('error', clear).on('close', clear)
-        stream.write(JSON.stringify({id})+'\n')
-      })
+      this.feed = this.#preview(id,false)
     }
-    clearTimeout(this.feed.timeout)
-    this.feed.timeout = setTimeout(() => this.stopCamera(), 2600)
+    clearTimeout(this.previewTimer)
+    this.previewTimer = setTimeout(() => this.stopCamera(), 2600)
     return performance.now() - this.feed.at < 1000 ? this.feed.image : null
+  }
+  stopCameraGrid() {
+    if (!this.grid) return
+    clearTimeout(this.gridTimer)
+    for (const feed of this.grid.values()) feed.stop()
+    this.grid = null
+  }
+  cameraGrid(active) {
+    // No measurement ID, calibration, or pose is associated with these
+    // independent preview images. Never use them as a synchronized set.
+    if (active!==true || this.closed || !this.readOnly || !this.stream ||
+        (this.measurement && !this.measurement.closed)) {
+      this.stopCameraGrid()
+      return {}
+    }
+    this.stopCamera()
+    this.grid ??= new Map()
+    clearTimeout(this.gridTimer)
+    this.gridTimer = setTimeout(()=>this.stopCameraGrid(),2600)
+    const images = {}, now = performance.now()
+    for (const id of cameras) {
+      let feed = this.grid.get(id)
+      if (feed && !feed.closed && now-feed.at > 12000) feed.stop()
+      if (!feed || (feed.closed && now>=feed.retryAt)) {
+        feed = this.#preview(id,true)
+        this.grid.set(id,feed)
+      }
+      if (feed.image && now-feed.at < 1000) images[id] = feed.image
+    }
+    return images
   }
 }
 module.exports = { RobotSession, validateCommand, parseModel, commandFor, fingerprint }

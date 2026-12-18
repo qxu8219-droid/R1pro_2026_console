@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('robot', {
   disconnect: () => ipcRenderer.send('disconnect'),
   command: cmd => ipcRenderer.send('command',cmd),
   camera: id => ipcRenderer.invoke('camera',id),
+  cameraGrid: active => ipcRenderer.invoke('camera-grid',active),
   snapshot: id => ipcRenderer.invoke('snapshot',id),
   measure: (id,camera,u,v) => ipcRenderer.invoke('measure',id,camera,u,v),
   releaseSnapshot: id => ipcRenderer.send('release-snapshot',id),

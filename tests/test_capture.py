@@ -125,6 +125,16 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(all(job.cancelled() for job in queued))
         self.assertIsNone(buf.views(NOW))
 
+    def test_timeout_identifies_missing_view_skew_or_missing_stable_pose(self):
+        for window, label in ((self.window(omitted='wrist_left'), '左腕'),
+                              (self.window(skew=15), '10 ms'),
+                              (self.window(moved='torso'), '稳定')):
+            with self.subTest(reason=label), patch.object(
+                    capture.time, 'monotonic', side_effect=[0., 1., 9.]), patch.object(
+                    capture.time, 'time_ns', return_value=NOW):
+                with self.assertRaisesRegex(ValueError, label):
+                    capture._wait_for_capture(None, window, lambda *args, **kwargs: None)
+
     def test_timeout_and_ambiguous_source_cannot_produce_measurement(self):
         node = Msg(count_publishers=lambda _: 1)
         with patch.object(capture.time, 'monotonic', side_effect=[0., 9.]):

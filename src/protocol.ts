@@ -54,6 +54,7 @@ declare global {
   interface Window { robot?: {
     defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,
     connect:(options:Login)=>void, disconnect:()=>void, command:(cmd:Command)=>void,
+    cameraGrid:(active:boolean)=>Promise<Partial<Record<CameraId,string>>>,
     snapshot:(id:string)=>Promise<Snapshot|{error:string}>,
     measure:(id:string,camera:CameraId,u:number,v:number)=>Promise<{target:XYZ}|{error:string}>,
     releaseSnapshot:(id:string)=>void,

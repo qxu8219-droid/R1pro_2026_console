@@ -20,12 +20,12 @@ LIMIT = 2 * 1024 * 1024
 SOI, EOI = b"\xff\xd8", b"\xff\xd9"
 
 
-def codecs():
+def codecs(grid=False):
     # Keep all reference frames in the H.264 decoder. Only subsample the output.
     gst = shutil.which("gst-launch-1.0")
     if gst and os.uname().machine == "aarch64":
         yield [gst, "-q", "fdsrc", "fd=0", "!", "h264parse", "!",
-               "nvv4l2decoder", "drop-frame-interval=5", "!", "nvvidconv", "!",
+               "nvv4l2decoder", f"drop-frame-interval={15 if grid else 5}", "!", "nvvidconv", "!",
                "video/x-raw,format=I420,width=800,pixel-aspect-ratio=1/1", "!",
                "jpegenc", "quality=72", "!", "fdsink", "fd=1", "sync=false"]
     ffmpeg = shutil.which("ffmpeg")
@@ -33,7 +33,7 @@ def codecs():
         yield [ffmpeg, "-nostdin", "-loglevel", "error", "-threads", "1",
                "-flags", "low_delay", "-probesize", "2048", "-analyzeduration", "0",
                "-f", "h264", "-i", "pipe:0", "-filter_threads", "1",
-               "-vf", "fps=6,scale=800:-2:flags=fast_bilinear",
+               "-vf", f"fps={2 if grid else 6},scale=800:-2:flags=fast_bilinear",
                "-threads", "1", "-c:v", "mjpeg",
                "-q:v", "5", "-f", "image2pipe", "pipe:1"]
 
@@ -41,8 +41,8 @@ def codecs():
 class Decoder:
     """Nonblocking pipes keep EOF, camera switches and disconnects responsive."""
 
-    def __init__(self):
-        self.options = list(codecs())
+    def __init__(self, grid=False):
+        self.options = list(codecs(grid))
         self.proc = None
         self.encoded = bytearray()
         self.decoded = bytearray()
@@ -126,7 +126,8 @@ class Decoder:
 
 
 class Preview:
-    def __init__(self, output):
+    def __init__(self, output, grid=False):
+        self.grid = grid
         self.output = output
         self.decoder = None
         self.frame = None
@@ -150,7 +151,7 @@ class Preview:
                 self.frame = data
         elif data.startswith((b"\0\0\1", b"\0\0\0\1")) or "264" in msg.format:
             if not self.decoder:
-                self.decoder = Decoder()
+                self.decoder = Decoder(self.grid)
             self.decoder.push(data)
 
     def flush(self):
@@ -160,7 +161,7 @@ class Preview:
         if self.pending and now - self.sent > 1:
             # Don't replay a stale queue if the SSH reader stops draining.
             raise BrokenPipeError
-        if not self.pending and self.frame and now - self.sent >= 1 / 6:
+        if not self.pending and self.frame and now - self.sent >= 1 / (2 if self.grid else 6):
             self.pending = memoryview(base64.b64encode(self.frame) + b"\n")
             self.sent = now
             self.frame = None
@@ -210,7 +211,8 @@ def main():
             while b"\n" in commands:
                 line, commands = commands.split(b"\n", 1)
                 try:
-                    camera = json.loads(line)["id"]
+                    request = json.loads(line)
+                    camera = request["id"]
                 except (ValueError, TypeError, KeyError, RecursionError):
                     continue
                 if camera == selected or (camera is not None and
@@ -220,6 +222,7 @@ def main():
                     node.destroy_subscription(subscription)
                     subscription = None
                 preview.reset()
+                preview = Preview(output, grid=request.get("grid") is True)
                 selected = camera
                 if camera:
                     subscription = node.create_subscription(
