@@ -59,3 +59,11 @@ jobs:
           cp "docs/releases/$tag.md" "$RUNNER_TEMP/notes.md"
           printf '\n提交 SHA · `%s`\n' "$(git rev-parse HEAD)" >> "$RUNNER_TEMP/notes.md"
           gh release create "$tag" --verify-tag --title "R1 Console $tag" --notes-file "$RUNNER_TEMP/notes.md"
+
+  desktop:
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/desktop.yml
+    with:
+      release_tag: ${{ github.ref_name }}

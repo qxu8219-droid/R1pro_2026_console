@@ -79,8 +79,9 @@ git rev-parse HEAD origin/main
 
 1. 从主线创建 `chore/release-x-y-z`。运行 `npm version X.Y.Z --no-git-tag-version` 同步清单及锁文件。更新变更记录和 `docs/releases/vX.Y.Z.md`，包含兼容性、验证证据、已知限制、迁移与回退方式。
 2. 通过发布 PR 的 CI、独立审阅与合并确认。单独确认本次发布授权。只在已快进同步、工作区干净、远端 CI 通过的 main 上打带注释标签。检查远端不存在同名标签，精确推送该标签。
-3. 推送版本标签会触发离线检查及源码 Release 发布。发布任务验证标签类型、主线提交和版本一致性，使用版本说明并附上实际提交 SHA。默认不公开现场配置或安装包。打包工作流需单独手动触发。分发安装包前复核每个系统的验收、签名和 SHA-256 校验清单。
-4. 核对 GitHub Release、远端标签及其指向的提交。发布失败先查明原因，重跑同一提交的失败任务。需改代码时另发补丁版，不覆盖旧版本文件。
+3. 推送正式版本标签后，`Repository checks` 核对离线测试、带注释标签、主线提交和版本一致性，创建含版本说明及实际 SHA 的 GitHub Release。随后自动调用 `Desktop packages`，在 Ubuntu x64、Windows x64、macOS ARM64 和 macOS Intel 上构建。各平台核对包内文件并运行已打包应用的离线模拟。全部通过后才向该标签上传 8 个安装包与 `SHA256SUMS`。安装包只进入 Release 附件，不提交到 Git。普通分支和 PR 不会发布安装包。
+4. 核对 GitHub Release、标签提交、目标架构、签名状态、运行结果和 SHA-256。当前没有团队签名证书或 Apple 公证，须在发布说明中列明。不得把自动化模拟写成硬件验收。若打包失败，先查日志，优先重跑同一次运行的失败任务。若需更改应用代码，另发新版本，禁止覆盖旧文件。
+5. [Desktop packages](https://github.com/qxu8219-droid/R1pro_2026_console/actions/workflows/desktop.yml) 支持手动运行。留空 `release_tag` 只试打包，产物存为临时 Actions 附件。为已有源码 Release 补发时，从 `main` 运行并填写完整标签，例如 `v2.0.0`。打包流程取自主线，应用源码固定为该标签所指的主线历史提交。上传时跳过摘要一致的已有文件，遇到同名不同摘要立即中止。
 
 ```bash
 git fetch origin --tags
