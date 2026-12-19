@@ -124,3 +124,95 @@ test('Positive interval endpoints work in both directions and tiny supported isl
   for(let y=45;y<54;y++)tiny.fill(1,y*w+104,y*w+113)
   assert.ok(!disparityMap(a,shift(a,7),tiny,mask,w,h,2,26).some(Boolean))
 })
+
+// Vary red or blue and compensate green to hold luminance constant.
+function chroma(field,channel=0,bias=0){
+  const rgb=new Uint8Array(n*3)
+  for(let p=0;p<n;p++){
+    const delta=Math.round((field[p]-128)*.8)
+    rgb.fill(128+bias,p*3,p*3+3)
+    rgb[p*3+channel]+=delta
+    rgb[p*3+1]-=Math.round(delta*(channel===0?77:29)/150)
+  }
+  return rgb
+}
+function neutral(field){
+  return Uint8Array.from({length:n*3},(_,i)=>field[Math.floor(i/3)])
+}
+
+test('Equal-luminance red and blue detail each give independent matches after a brightness shift',()=>{
+  const a=noise(), b=shift(a,14),l=new Uint8Array(n).fill(128),r=new Uint8Array(n).fill(136)
+  const ml=valid(),mr=valid()
+  for(let y=0;y<h;y++){
+    ml.fill(0,y*w+65,y*w+73)
+    mr.fill(0,y*w+100,y*w+115)
+  }
+  assert.ok(!disparityMap(l,r,ml,mr,w,h,2,33).some(Boolean))
+  for(const channel of [0,2]){
+    const map=disparityMap(l,r,ml,mr,w,h,2,33,chroma(a,channel),chroma(b,channel,8))
+    const values=region(map,30,57)
+    assert.ok(values.length>.9*27*80,'lost colour detail')
+    assert.ok(values.every(d=>Math.abs(d-14)<.25))
+    assert.equal(region(map,65,73).length,0)
+    assert.equal(region(map,115,128).length,0)
+  }
+})
+
+test('Very faint correlated detail can match at a wider scale without changing existing readings',()=>{
+  const a=noise().map((v,i)=>i%w<90?v:127+Math.floor(v/80)),b=shift(a,14)
+  const original=disparityMap(a,b,valid(),valid(),w,h,2,33)
+  const extra=disparityMap(a,b,valid(),valid(),w,h,2,33,neutral(a),neutral(b))
+  assert.ok(original.some(Boolean))
+  assert.ok(original.every((d,i)=>!d||d===extra[i]),'existing stereo observations take priority')
+  assert.equal(region(original,100,158).length,0)
+  const values=region(extra,100,158)
+  assert.ok(values.length>.75*58*80)
+  assert.ok(values.every(d=>Math.abs(d-14)<.25))
+})
+
+test('Colour cannot create disparities from flat, unrelated, aliased or inconsistent observations',()=>{
+  const a=noise(),flat=new Uint8Array(n).fill(128)
+  const repeat=a.map((_,i)=>a[i-i%w+i%8])
+  for(const [l,r] of [[chroma(flat),chroma(flat)],[chroma(a),chroma(flat)],
+      [chroma(a),chroma(noise(123))],[chroma(repeat),chroma(shift(repeat,9))],
+      [chroma(a),chroma(shift(a,14),2)]]){
+    const map=disparityMap(flat,flat,valid(),valid(),w,h,2,33,l,r)
+    assert.equal(region(map,44,w-12).length,0)
+  }
+  assert.throws(()=>disparityMap(flat,flat,valid(),valid(),w,h,2,33,chroma(a)))
+  assert.throws(()=>disparityMap(flat,flat,valid(),valid(),w,h,2,33,chroma(a),chroma(a).slice(1)))
+})
+
+test('Identical colour variation on surfaces with incompatible mean colours is insufficient',()=>{
+  const a=noise().map(v=>Math.round(v*.5)+64)
+  const b=shift(a,14).map(v=>Math.min(255,v+60))
+  const gray=new Uint8Array(n).fill(128)
+  const map=disparityMap(gray,gray,valid(),valid(),w,h,2,33,chroma(a),chroma(b))
+  assert.equal(region(map,44,w-12).length,0)
+})
+
+test('Colour matches stop at an occlusion and cannot spread into a uniform object',()=>{
+  const a=noise(),b=shift(a,7),foreground=noise(123),gray=new Uint8Array(n).fill(128)
+  for(let y=0;y<h;y++)for(let x=76;x<131;x++){
+    const p=y*w+x
+    a[p]=x>=95&&x<=110?128:foreground[p]
+    b[p-23]=a[p]
+  }
+  const map=disparityMap(gray,gray,valid(),valid(),w,h,3,35,chroma(a),chroma(b))
+  for(const [lo,hi,d] of [[30,52,7],[82,91,23],[116,126,23],[139,160,7]]){
+    const values=region(map,lo,hi)
+    assert.ok(values.length>.9*(hi-lo)*80)
+    assert.ok(values.every(x=>Math.abs(x-d)<.25))
+  }
+  assert.equal(region(map,62,74).length,0,'background hidden in right image')
+  assert.equal(region(map,96,110).length,0,'uniform centre on the object')
+})
+
+test('A wide colour patch spanning a strong material boundary is not an interior measurement',()=>{
+  const field=noise().map((v,i)=>Math.round(v/5)+(i%w<90?40:160))
+  const gray=new Uint8Array(n).fill(128)
+  const map=disparityMap(gray,gray,valid(),valid(),w,h,2,33,chroma(field),chroma(shift(field,14)))
+  assert.ok(region(map,49,80).length>.85*31*80)
+  assert.ok(region(map,98,140).length>.85*42*80)
+  assert.equal(region(map,86,94).length,0)
+})

@@ -1,7 +1,8 @@
 // Rectified stereo only: positive d means the matching pixel is at x-d in
 // the right image. Zero is reserved for unsupported measurements.
 const missing=0xffffffff
-type Image={gray:Uint8Array,code:Uint32Array,radius:Uint8Array}
+const channelTags=[0,0b001111,0b111100]
+type Image={gray:Uint8Array,code:Uint32Array,radius:Uint8Array,planes?:Uint8Array[]}
 
 function describe(gray:Uint8Array,mask:Uint8Array,w:number,h:number):Image {
   const code=new Uint32Array(w*h).fill(missing),radius=new Uint8Array(w*h)
@@ -32,6 +33,96 @@ function describe(gray:Uint8Array,mask:Uint8Array,w:number,h:number):Image {
     code[p]=bits
   }
   return {gray,code,radius}
+}
+
+// Sparse 5x5 Census over a 9x9 footprint. Red-green and blue-green
+// differences retain edges between materials of similar luminance.
+// Always require horizontal detail at the centre itself, so a flat area
+// cannot inherit the displacement of a distant textured edge.
+function describeWide(gray:Uint8Array,rgb:Uint8Array,mask:Uint8Array,w:number,h:number,known:Float32Array):Image{
+  const n=w*h,code=new Uint32Array(n).fill(missing),radius=new Uint8Array(n).fill(4)
+  const red=new Uint8Array(n),blue=new Uint8Array(n)
+  for(let i=0;i<n;i++){
+    const k=3*i
+    red[i]=(rgb[k]-rgb[k+1]+256)>>1
+    blue[i]=(rgb[k+2]-rgb[k+1]+256)>>1
+  }
+  const planes=[gray,red,blue]
+  for(let y=4;y<h-4;y++)for(let x=4;x<w-4;x++){
+    const p=y*w+x
+    if(known[p]&&known[p-1]&&known[p+1]&&known[p-w]&&known[p+w])continue
+    let ok=true
+    for(let j=-4;j<=4&&ok;j++)for(let i=-4;i<=4;i++){
+      if(!mask[p+j*w+i]){ok=false;break}
+    }
+    if(!ok)continue
+    let selected=-1,best=0,mean=0
+    for(let c=0;c<planes.length;c++){
+      const plane=planes[c]
+      let dx=0
+      for(let j=-1;j<=1;j++){
+        const k=p+j*w
+        dx+=Math.abs(plane[k-1]-plane[k])+Math.abs(plane[k]-plane[k+1])
+      }
+      if(dx<3)continue
+      let sum=0,square=0
+      for(let j=-4;j<=4;j+=2)for(let i=-4;i<=4;i+=2){
+        const g=plane[p+j*w+i]
+        sum+=g;square+=g*g
+      }
+      // JPEG chroma channels are typically subsampled and need a higher
+      // noise floor. Do not select a channel on the strength of one outlier.
+      const variance=(square-sum*sum/25)/25
+      if(variance<(c?2:.3))continue
+      const score=Math.min(variance,dx*dx)
+      if(score>best){best=score;selected=c;mean=sum/25}
+    }
+    if(selected<0)continue
+    const plane=planes[selected]
+    // Four differing tag bits penalise an inconsistent winning channel
+    // without changing the byte-sized bound on path aggregation costs.
+    let bits=channelTags[selected]
+    for(let j=-4;j<=4;j+=2)for(let i=-4;i<=4;i+=2)
+      bits=(bits<<1)|Number(plane[p+j*w+i]>mean)
+    code[p]=bits
+  }
+  return {gray,code,radius,planes}
+}
+
+// Census and normalised correlation remove offsets. Verify that the
+// central 3x3 neighbourhoods also agree in colour, allowing small shifts
+// in white balance and a larger difference in exposure between cameras.
+function compatibleColour(a:Uint8Array[],b:Uint8Array[],p:number,q:number,w:number){
+  for(let c=0;c<a.length;c++){
+    let sum=0
+    for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+      const k=j*w+i
+      sum+=a[c][p+k]-b[c][q+k]
+    }
+    if(Math.abs(sum)>9*(c===0?45:16))return false
+  }
+  return true
+}
+
+// At an occlusion the largest edge in a wide patch can dominate its
+// centre. Compare means of opposing 9x3 strips. Random high-contrast
+// detail has high variance but no sustained change between the sides.
+function crossesEdge(planes:Uint8Array[],p:number,w:number){
+  for(let c=0;c<planes.length;c++){
+    const plane=planes[c]
+    let sx=0,sy=0,ex=0,ey=0,sum=0,square=0
+    for(let j=-4;j<=4;j++)for(let i=-4;i<=4;i++){
+      const v=plane[p+j*w+i]
+      ex+=i===4?v:i===-4?-v:0
+      ey+=j===4?v:j===-4?-v:0
+      sx+=i>1?v:i< -1?-v:0
+      sy+=j>1?v:j< -1?-v:0
+      sum+=v;square+=v*v
+    }
+    const gap=Math.max(Math.abs(sx),Math.abs(sy),2*Math.abs(ex),2*Math.abs(ey))/27
+    if(gap>(c===0?36:20)&&gap*gap>1.21*(square/81-(sum/81)**2))return true
+  }
+  return false
 }
 
 function popcount(x:number){
@@ -135,13 +226,17 @@ function bestDisparities(a:Image,b:Image,w:number,h:number,min:number,num:number
     }
     if(!unique)continue
     const radius=Math.max(a.radius[p],b.radius[target])
-    const centre=correlation(a.gray,b.gray,w,p,target,radius)
-    if(centre<.68)continue
+    const tag=a.code[p]>>>25,channel=channelTags.indexOf(tag)
+    if(tag!==(b.code[target]>>>25))continue
+    const left=a.planes?.[channel]??a.gray,right=b.planes?.[channel]??b.gray
+    const centre=correlation(left,right,w,p,target,radius)
+    if(centre<(a.planes ? .8 : .68))continue
+    if(a.planes&&b.planes&&(!compatibleColour(a.planes,b.planes,p,target,w)||crossesEdge(a.planes,p,w)))continue
     // Refine the integer winner using image evidence, not a smoothed depth.
     let delta=0
     if(best>0&&best<end&&b.code[target-1]!==missing&&b.code[target+1]!==missing){
-      const prev=correlation(a.gray,b.gray,w,p,target-direction,radius)
-      const next=correlation(a.gray,b.gray,w,p,target+direction,radius)
+      const prev=correlation(left,right,w,p,target-direction,radius)
+      const next=correlation(left,right,w,p,target+direction,radius)
       const curvature=2*centre-prev-next
       if(curvature<.01||Math.max(prev,next)>centre+.12)continue
       delta=Math.max(-.5,Math.min(.5,.5*(next-prev)/curvature))
@@ -176,13 +271,16 @@ function rejectSpeckles(map:Float32Array,w:number){
 /** A left-view disparity map. Only independently matched, consistent
  * observations are returned. Invalid areas are never filled or extrapolated. */
 export function disparityMap(left:Uint8Array,right:Uint8Array,validLeft:Uint8Array,validRight:Uint8Array,
-    width:number,height:number,minD:number,maxD:number):Float32Array{
+    width:number,height:number,minD:number,maxD:number,leftRgb?:Uint8Array,rightRgb?:Uint8Array):Float32Array{
   const size=width*height,num=maxD-minD+1
   if(![width,height,minD,maxD].every(Number.isInteger)||width<5||height<5||
       width>4096||height>4096||minD<1||maxD<minD||maxD>=width||
       size>1024*1024||size*num>96*1024*1024||
       [left,right,validLeft,validRight].some(a=>!(a instanceof Uint8Array)||a.length!==size))
     throw Error('双目图像尺寸或视差范围无效')
+  if((leftRgb!==undefined||rightRgb!==undefined)&&
+      [leftRgb,rightRgb].some(a=>!(a instanceof Uint8Array)||a.length!==size*3))
+    throw Error('双目彩色图像尺寸无效')
   const a=describe(left,validLeft,width,height),b=describe(right,validRight,width,height)
   const volume=new Uint8Array(size*num)
   const forward=bestDisparities(a,b,width,height,minD,num,-1,volume)
@@ -194,5 +292,33 @@ export function disparityMap(left:Uint8Array,right:Uint8Array,validLeft:Uint8Arr
     if(!back||Math.abs(d-back)>1)forward[i]=0
   }
   rejectSpeckles(forward,width)
+  if(leftRgb&&rightRgb){
+    const occupied=new Float32Array(size)
+    for(let i=0;i<size;i++)if(forward[i])occupied[i-Math.round(forward[i])]=forward[i]
+    const l=describeWide(left,leftRgb,validLeft,width,height,forward)
+    const r=describeWide(right,rightRgb,validRight,width,height,occupied)
+    const extra=bestDisparities(l,r,width,height,minD,num,-1,volume)
+    const back=bestDisparities(r,l,width,height,minD,num,1,volume)
+    for(let i=0;i<size;i++){
+      const d=extra[i]
+      if(!d)continue
+      const q=i-Math.round(d)
+      if(!back[q]||Math.abs(d-back[q])>.75||
+          (occupied[q]&&Math.abs(occupied[q]-d)>1)){extra[i]=0;continue}
+      // Occluded strips can give a small, internally consistent cluster
+      // contradicted by every original measurement in the wide footprint.
+      let conflicts=0,agree=0
+      const limit=Math.max(1.25,.12*d)
+      for(let y=-4;y<=4;y++)for(let x=-4;x<=4;x++){
+        const value=forward[i+y*width+x]
+        if(!value)continue
+        if(Math.abs(value-d)>limit)conflicts++
+        else agree++
+      }
+      if(conflicts>=6&&!agree)extra[i]=0
+    }
+    rejectSpeckles(extra,width)
+    for(let i=0;i<size;i++)if(!forward[i])forward[i]=extra[i]
+  }
   return forward
 }
