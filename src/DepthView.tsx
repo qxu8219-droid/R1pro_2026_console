@@ -66,20 +66,27 @@ function palette(stops:number[]){
   }
   return rgb
 }
-function raster(map:DepthMap,enhance:boolean){
+function raster(map:DepthMap,enhance:boolean,showEstimates:boolean){
   const stops=enhance?contrast(map.z):fixed
   const lut=palette(stops)
   const image=new ImageData(map.width,map.height)
-  let valid=0
+  let valid=0,estimated=0
   for(let i=0;i<map.z.length;i++){
-    const z=map.z[i]
+    const direct=map.z[i]>0
+    const z=direct?map.z[i]:map.estimatedZ?.[i]??0
     if(!Number.isFinite(z)||z<=0)continue
+    if(direct)valid++
+    else{
+      estimated++
+      if(!showEstimates)continue
+    }
     const k=4*Math.min(3000,Math.round(z*1000))
     const p=i*4
     for(let j=0;j<4;j++)image.data[p+j]=lut[k+j]
-    valid++
+    // Use a fine diagonal hatch for estimates. Do not change the colour scale.
+    if(!direct)image.data[p+3]=(i%map.width+Math.floor(i/map.width))%4===0?96:185
   }
-  return {image,valid,stops}
+  return {image,valid,estimated,stops}
 }
 const mm=(value:number)=>Math.round(value*1000)+' mm'
 
@@ -89,12 +96,13 @@ type Props={frame:Snapshot,state?:State,choice?:DepthPick,reference?:GridPoint,d
 export function DepthView({frame,state,choice,reference,disabled,onPick,onError}:Props){
   const [mode,setMode]=useState('叠加')
   const [enhance,setEnhance]=useState(false)
+  const [showEstimates,setShowEstimates]=useState(true)
   const [hover,setHover]=useState<GridPoint>()
   const [drag,setDrag]=useState<Region>()
   const canvas=useRef<HTMLCanvasElement>(null)
   const photo=useRef<HTMLImageElement>(null)
   const map=state?.map
-  const heat=useMemo(()=>map?raster(map,enhance):null,[map,enhance])
+  const heat=useMemo(()=>map?raster(map,enhance,showEstimates):null,[map,enhance,showEstimates])
   useLayoutEffect(()=>{
     if(heat&&canvas.current)canvas.current.getContext('2d')?.putImageData(heat.image,0,0)
   },[heat])
@@ -104,7 +112,8 @@ export function DepthView({frame,state,choice,reference,disabled,onPick,onError}
   const {width:w,height:h}=map
   const [iw,ih]=frame.sizes.head_left
   const probe=hover??reference
-  const point=probe?depthAt(map,probe):null
+  const point=probe?depthAt(map,probe,showEstimates):null
+  const percent=(count:number)=>(100*count/(w*h)).toFixed(1)+'%'
   function grid(e:PointerEvent<HTMLCanvasElement>):GridPoint{
     const r=e.currentTarget.getBoundingClientRect()
     return {x:Math.min(w-1,Math.max(0,Math.floor((e.clientX-r.x)*w/r.width))),
@@ -139,7 +148,9 @@ export function DepthView({frame,state,choice,reference,disabled,onPick,onError}
           }catch(reason){error=reason}
         }
       }
-      onError(error instanceof Error?error.message:'该区域无法估距')
+      if(!to&&error instanceof MissingCentre&&depthAt(map,from,showEstimates)?.estimated)
+        onError('此处仅有表面推算，请框住物品或点击附近有双目匹配的区域')
+      else onError(error instanceof Error?error.message:'该区域无法估距')
     }
   }
   const region=drag??choice
@@ -152,9 +163,12 @@ export function DepthView({frame,state,choice,reference,disabled,onPick,onError}
       </div>
       <button className="depth-contrast" disabled={mode==='原图'||!heat.valid} aria-pressed={enhance}
         title="根据本帧有效深度重新分配颜色，读数保持不变" onClick={()=>setEnhance(!enhance)}>增强对比</button>
-      <span>左目 · {frame.lenses?'双目估算':'模拟几何'}</span>
-      <span title={`深度网格 ${w} × ${h}，比例按左目全画面计算`}>
-        有效 {(100*heat.valid/(w*h)).toFixed(1)}%</span>
+      {frame.lenses&&<button className="depth-contrast" aria-label="表面推算" aria-pressed={showEstimates}
+        disabled={!heat.estimated} title="斜纹为附近同色表面的推算，仅供查看。测距只使用双目匹配点"
+        onClick={()=>setShowEstimates(v=>!v)}>表面推算</button>}
+      <span className="depth-coverage" title={`左目网格 ${w} × ${h}，比例按全画面计算`}>
+        {frame.lenses?'双目':'模拟几何'} {percent(heat.valid)}
+        {!!heat.estimated&&showEstimates&&<span> ＋ 推算 {percent(heat.estimated)}</span>}</span>
       <span className="push">{frame.lenses&&<time dateTime={new Date(frame.capturedAt).toISOString()}>
         {new Date(frame.capturedAt).toLocaleTimeString('zh-CN',{hour12:false})} 拍摄 · </time>}非实时</span>
     </div>
@@ -189,10 +203,13 @@ export function DepthView({frame,state,choice,reference,disabled,onPick,onError}
         <div>{heat.stops.map((v,i)=><span key={v} style={{left:100*i/(heat.stops.length-1)+'%'}}>
           {i===0?'≤':i===heat.stops.length-1?'≥':''}{v}</span>)}</div>
       </div>
-      <span><i/>{mode==='纯深度'?'无深度':'灰阶无深度'}</span></> }
+      <span className="depth-legend">
+        {showEstimates&&!!heat.estimated&&<><i className="hatch"/>推算　</>}
+        <i/>{mode==='纯深度'?'无深度':'灰阶无深度'}</span></> }
     </div>
     <div className="depth-probe" role="status">
       <MousePointer2 size={15}/>{!heat.valid?'本帧没有可信深度，请检查双目标定或重新采集':!probe?'移动鼠标查看深度，点击取点或拖框选取物品表面':
+        point?.estimated?<span><strong>表面推算</strong>　深度约 {mm(point.depth)}　直距约 {mm(point.range)}　仅供参考</span>:
         point?<span>{hover?'指针处':'紫圈处'}　光轴深度 Z <b>{mm(point.depth)}</b>　相机直距 <b>{mm(point.range)}</b></span>:
         (hover?'指针处无有效深度':'紫圈处无有效深度')}
     </div>

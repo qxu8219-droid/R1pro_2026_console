@@ -43,8 +43,14 @@
 .vision-modes .depth-contrast{border:1px solid var(--line);font-size:12px;padding:6px 10px}
 .vision-modes .depth-contrast[aria-pressed=true]{background:#eef4ff;color:#205fdd;border-color:#bbd0fb}
 .vision-modes .depth-contrast:disabled{color:#9eabbd}
-.depth-controls{white-space:nowrap}
+.depth-controls{white-space:nowrap;gap:12px}
+.depth-coverage span,.depth-probe strong{color:#815218}
+.depth-key .hatch{background:repeating-linear-gradient(135deg,#556983 0 2px,#d1dce8 2px 4px)}
 @media(max-width:1200px){
   .vision-modes.depth-controls{gap:8px}
   .depth-controls button{padding-inline:9px}
+  .depth-coverage span{display:block}
+  .depth-controls .push time{display:block}
+  .depth-controls .push{font-size:11px;text-align:right}
+  .depth-controls .depth-contrast{padding-inline:6px}
 }
