@@ -12,6 +12,11 @@ type UV=[number,number]
 const cameras:CameraId[]=['head_left','head_right','wrist_left','wrist_right']
 const invalid='四路相机标定无效或与图像尺寸不符'
 const minCentreStd=4
+const noDetail='无可靠共视细节'
+const repeated='相似纹理过多'
+const epipolarMismatch='双目极线偏差过大'
+const occluded='中心被遮挡或周围纹理不一致'
+const weak='纹理不足'
 const outOfView='选点靠近边缘或超出镜头有效范围'
 const dot=(a:XYZ,b:XYZ)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
 const sub=(a:XYZ,b:XYZ):XYZ=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]]
@@ -28,7 +33,7 @@ function matrix(a:number[][],n:number) {
   return Array.isArray(a)&&a.length===n&&a.every(row=>numbers(row,n))
 }
 
-class View {
+class Projection {
   readonly origin:XYZ
   readonly right:XYZ
   readonly down:XYZ
@@ -38,15 +43,13 @@ class View {
   readonly d:number[]
   readonly w:number
   readonly h:number
-  readonly pixels:Uint8Array
 
-  constructor(id:CameraId,lens:Lens,pixels:Uint8Array) {
+  constructor(id:CameraId,lens:Lens) {
     if(!lens||!numbers(lens.image_size,2))throw Error(invalid)
     const {K:k,D:d,T_base_camera:t,image_size:[w,h]}=lens
     const fish=id.startsWith('wrist')
     if(lens.model!==(fish?'opencv_fisheye_equidistant_4d':'opencv_pinhole_rational_8d')||
        !Number.isInteger(w)||!Number.isInteger(h)||Math.min(w,h)<64||Math.max(w,h)>4096||
-       !(pixels instanceof Uint8Array)||pixels.length!==w*h||
        !matrix(k,3)||!matrix(t,4)||!numbers(d,fish?4:8)||d.some(v=>Math.abs(v)>20)||
        k[0][0]<=w/8||k[0][0]>=2*w||k[1][1]<=h/8||k[1][1]>=2*h||
        k[0][2]<=0||k[0][2]>=w||k[1][2]<=0||k[1][2]>=h||
@@ -63,7 +66,6 @@ class View {
     this.fish=fish
     this.w=w
     this.h=h
-    this.pixels=pixels
   }
 
   // Local camera axes are OpenCV optical coordinates. Reuse the output
@@ -133,6 +135,60 @@ class View {
     if(!this.project(x,y,z,uv))throw Error(outOfView)
     return uv
   }
+}
+
+type PracticeGeometry={
+  width:number,height:number,
+  ray:(camera:CameraId,u:number,v:number)=>{origin:XYZ,direction:XYZ},
+  project:(camera:CameraId,world:XYZ)=>UV
+}
+
+// Sample the calibrated ray at inverse-depth intervals. The curve guides
+// a second observation; it is not an observation or a depth estimate.
+export function headGuide(seed:Pixel,lenses:Record<CameraId,Lens>|null,demo?:PracticeGeometry|null){
+  const {camera,u,v}=seed
+  if(camera!=='head_left'&&camera!=='head_right')return null
+  const peer:CameraId=camera==='head_left'?'head_right':'head_left'
+  try {
+    let origin:XYZ, direction:XYZ, w:number, h:number, project:(xyz:XYZ)=>UV
+    if(lenses){
+      const first=new Projection(camera,lenses[camera]),other=new Projection(peer,lenses[peer])
+      origin=first.origin
+      direction=unit(first.bearing(u,v))
+      w=other.w
+      h=other.h
+      project=xyz=>other.pixel(xyz)
+    }else if(demo){
+      const ray=demo.ray(camera,u,v)
+      origin=ray.origin
+      direction=ray.direction
+      w=demo.width
+      h=demo.height
+      project=xyz=>demo.project(peer,xyz)
+    }else return null
+    const segments:UV[][]=[]
+    let segment:UV[]=[]
+    for(let i=0;i<=192;i++){
+      const range=1/(1/3+(1/.18-1/3)*i/192)
+      try {
+        const q=project(addScaled(origin,direction,range))
+        if(q[0]>=0&&q[1]>=0&&q[0]<w&&q[1]<h){segment.push(q);continue}
+      }catch{ /* Stop at a lens boundary instead of joining across it. */ }
+      if(segment.length>1)segments.push(segment)
+      segment=[]
+    }
+    if(segment.length>1)segments.push(segment)
+    return segments.length?{camera:peer,segments}:null
+  }catch{return null}
+}
+
+class View extends Projection {
+  readonly pixels:Uint8Array
+  constructor(id:CameraId,lens:Lens,pixels:Uint8Array) {
+    super(id,lens)
+    if(!(pixels instanceof Uint8Array)||pixels.length!==this.w*this.h)throw Error(invalid)
+    this.pixels=pixels
+  }
   sample(u:number,v:number){
     const x=Math.floor(u), y=Math.floor(v), a=u-x, b=v-y
     const i=y*this.w+x, k=i+this.w, p=this.pixels
@@ -156,12 +212,14 @@ function patch(source:View,other:View,[u,v]:UV,normal:XYZ,radius:number,step:num
   }
   const uv:UV=[0,0]
   // Zero-mean normalized cross-correlation. Do not score partial patches.
-  function score(range:number){
+  function score(range:number,du=0,dv=0){
     let a=0,b=0,aa=0,bb=0,ab=0
     for(let i=0;i<values.length;i++){
       const r=directions[i]
       if(!other.project(offset[0]+range*r[0],offset[1]+range*r[1],offset[2]+range*r[2],uv))return -1
-      const x=values[i],y=other.sample(uv[0],uv[1])
+      const u=uv[0]+du,v=uv[1]+dv
+      if(u<0||v<0||u>=other.w-1||v>=other.h-1)return -1
+      const x=values[i],y=other.sample(u,v)
       a+=x
       b+=y
       aa+=x*x
@@ -176,9 +234,30 @@ function patch(source:View,other:View,[u,v]:UV,normal:XYZ,radius:number,step:num
   return {score,std,ray}
 }
 
-function sweep(source:View,other:View,pixel:UV,normal:XYZ){
-  const {ray,std,score}=patch(source,other,pixel,normal,10,2)
-  if(std<6)throw Error('纹理不足')
+// In an unrectified image the epipolar curve can be tilted or bent.
+// Compute its perpendicular in the target image at the current range.
+function curveNormal(source:View,other:View,ray:XYZ){
+  const start=other.local(sub(source.origin,other.origin)), dir=other.local(ray)
+  const a:UV=[0,0],b:UV=[0,0]
+  function project(t:number,uv:UV){
+    return other.project(start[0]+dir[0]*t,start[1]+dir[1]*t,start[2]+dir[2]*t,uv)
+  }
+  return (range:number,perp:UV)=>{
+    if(!project(range,a)||!project(range+.001,b))return false
+    const dx=b[0]-a[0],dy=b[1]-a[1],len=Math.hypot(dx,dy)
+    if(len<1e-6)return false
+    perp[0]=-dy/len
+    perp[1]=dx/len
+    return true
+  }
+}
+
+type Sweep={point:XYZ,range:number,observed:UV,du:number,dv:number}
+function sweep(source:View,other:View,pixel:UV,normal:XYZ,coarse:true):boolean
+function sweep(source:View,other:View,pixel:UV,normal:XYZ):Sweep
+function sweep(source:View,other:View,pixel:UV,normal:XYZ,coarse=false){
+  const {ray,std,score}=patch(source,other,pixel,normal,10,coarse?4:2)
+  if(!coarse&&std<6)throw Error(weak)
   const baseline=sub(other.origin,source.origin)
   const along=dot(baseline,ray),perp=Math.hypot(...addScaled(baseline,ray,-along))
   if(perp<.02)throw Error('视差不足')
@@ -189,40 +268,100 @@ function sweep(source:View,other:View,pixel:UV,normal:XYZ){
   const count=Math.min(4096,Math.ceil((hi-lo)*Math.max(other.k[0][0],other.k[1][1])*1.6))
   if(count<8)throw Error(outOfView)
   const step=(hi-lo)/count,scores=new Float64Array(count+1)
-  let best=0
-  for(let i=0;i<=count;i++){
-    scores[i]=score(along+perp/Math.tan(lo+i*step))
-    if(scores[i]>scores[best])best=i
+  const headPair=!source.fish&&!other.fish
+  const perpendicular=curveNormal(source,other,ray), cross:UV=[0,0]
+  const distance=(t:number)=>along+perp/Math.tan(t)
+  let best=0,shift=0
+  for(let i=0;i<=count;i+=coarse?2:1){
+    const range=distance(lo+i*step)
+    let peak=score(range), offset=0
+    if(headPair&&peak!==-1&&perpendicular(range,cross)){
+      for(const side of [-1,1]){
+        const value=score(range,cross[0]*side,cross[1]*side)
+        if(value>peak){peak=value;offset=side}
+      }
+    }
+    if(coarse&&peak>.62)return true
+    scores[i]=peak
+    if(peak>scores[best]){best=i;shift=offset}
   }
+  if(coarse)return false
   const peak=scores[best]
-  if(best===0||best===count||peak<.78)throw Error('无可靠共视细节')
-  for(let i=0;i<=count;i++)if(Math.abs(i-best)>6&&scores[i]>peak-.08)throw Error('相似纹理过多')
-  const a=scores[best-1],b=scores[best+1],curvature=2*peak-a-b
+  if(best===0||best===count||peak<.78)throw Error(noDetail)
+  for(let i=0;i<=count;i++)if(Math.abs(i-best)>6&&scores[i]>peak-.08)throw Error(repeated)
+  const centre=lo+best*step
+  if(headPair&&!perpendicular(distance(centre),cross))throw Error(outOfView)
+  const at=(t:number,d=shift)=>score(distance(t),cross[0]*d,cross[1]*d)
+  const a=at(centre-step),b=at(centre+step),curvature=2*peak-a-b
   if(Math.min(a,b)<=-1||curvature<.005)throw Error('匹配峰值不明确')
-  // A fractional click may put the best score between coarse candidates.
-  // Re-sample the immediate neighbourhood before fitting the final peak.
-  let theta=lo+(best+.5*(b-a)/curvature)*step
+  let theta=centre+.5*(b-a)/curvature*step
+  if(headPair){
+    // Refine orthogonally before subpixel depth fitting. Reject a peak
+    // still improving outside the original 1.5 px reprojection bound.
+    let refined=at(theta)
+    for(let d=-1.5;d<=1.5;d+=.25){
+      const value=at(theta,d)
+      if(value>refined){shift=d;refined=value}
+    }
+    if(Math.abs(shift)===1.5&&at(theta,Math.sign(shift)*2)>refined+.005)
+      throw Error(epipolarMismatch)
+  }
   const delta=step/4
-  const at=(t:number)=>score(along+perp/Math.tan(t))
   const l=at(theta-delta),m=at(theta),r=at(theta+delta)
   if(m<Math.max(l,r))theta+=r>l?delta:-delta
   else if(2*m-l-r>1e-6)theta+=.5*(r-l)/(2*m-l-r)*delta
-  const range=along+perp/Math.tan(theta)
-  return {point:addScaled(source.origin,ray,range),range}
+  const range=distance(theta),point=addScaled(source.origin,ray,range),observed=other.pixel(point)
+  const du=cross[0]*shift,dv=cross[1]*shift
+  observed[0]+=du
+  observed[1]+=dv
+  return {point,range,observed,du,dv}
+}
+
+function planeNormals(source:View,other:View,pixel:UV):XYZ[]{
+  const axis=source.fish===other.fish?unit(addScaled(source.axis,other.axis,1)):
+    (source.fish?other.axis:source.axis)
+  if(source.fish||other.fish)return [axis]
+  // A patch on a work surface is foreshortened, especially off axis.
+  // Keep one world-space normal for both the forward and reverse match.
+  const normals=[axis], ray=unit(source.bearing(...pixel))
+  const horizontal:XYZ=[0,0,Math.sign(ray[2])]
+  for(const n of [ray,horizontal]){
+    if(dot(ray,n)>.1&&normals.every(prev=>dot(n,prev)<.998))normals.push(n)
+  }
+  return normals
 }
 
 function triangulate(source:View,other:View,pixel:UV){
-  const normal=source.fish===other.fish?unit(addScaled(source.axis,other.axis,1)):
-    (source.fish?other.axis:source.axis)
-  const {point,range}=sweep(source,other,pixel,normal)
-  const observed=other.pixel(point)
+  const verified:ReturnType<typeof matchPlane>[]=[]
+  for(const normal of planeNormals(source,other,pixel)){
+    let match
+    try {match=matchPlane(source,other,pixel,normal)}
+    catch(error){
+      // An alternate plane cannot rescue an explicit rejection. Once a
+      // hypothesis has passed, test the remaining planes for rivals only.
+      if(!(error instanceof Error)||(!verified.length&&error.message!==noDetail))throw error
+      continue
+    }
+    for(const prev of verified){
+      if(Math.abs(prev.range-match.range)>.02||
+         Math.hypot(prev.observed[0]-match.observed[0],prev.observed[1]-match.observed[1])>1.5)
+        throw Error(repeated)
+    }
+    verified.push(match)
+  }
+  if(!verified.length)throw Error(noDetail)
+  return verified[0]
+}
+
+function matchPlane(source:View,other:View,pixel:UV,normal:XYZ){
+  const {point,range,observed,du,dv}=sweep(source,other,pixel,normal)
   const reverse=sweep(other,source,observed,normal)
-  const back=source.pixel(reverse.point)
+  const back=reverse.observed
   if(Math.hypot(back[0]-pixel[0],back[1]-pixel[1])>.9||Math.hypot(...sub(point,reverse.point))>.02)
     throw Error('双向匹配不一致')
   const centre=patch(source,other,pixel,normal,3,1)
-  if(centre.std<minCentreStd||centre.score(range)<.7||patch(source,other,pixel,normal,20,1).score(range)<.7)
-    throw Error('中心被遮挡或周围纹理不一致')
+  if(centre.std<minCentreStd||centre.score(range,du,dv)<.7||patch(source,other,pixel,normal,20,1).score(range,du,dv)<.7)
+    throw Error(occluded)
   return {point,range,observed}
 }
 
@@ -261,7 +400,17 @@ function candidates(view:View,seed?:Pixel){
       if(score>(best.get(tile)?.score??0))best.set(tile,{u,v,score})
     }
   }
-  return [...best.values()].sort((a,b)=>b.score-a.score).slice(0,seed?6:8)
+  const shortlist=[]
+  for(const c of [...best.values()].sort((a,b)=>b.score-a.score)){
+    // A sharp corner near a lens pole can never pass the context test.
+    try {
+      view.bearing(c.u,c.v)
+      for(const dx of [-20,20])for(const dy of [-20,20])view.bearing(c.u+dx,c.v+dy)
+    } catch {continue}
+    shortlist.push(c)
+    if(shortlist.length===(seed?6:24))break
+  }
+  return shortlist
 }
 
 function flatCentre(view:View,u:number,v:number){
@@ -298,16 +447,35 @@ export class PointMatcher {
     if(!numbers(world,3))throw Error(outOfView)
     return this.view(camera).pixel(world)
   }
+  // Screen additional scene-wide candidates with sparse samples. A hit is
+  // only a reason to run the full bidirectional checks against every camera.
+  private plausible(source:View,pixel:UV){
+    for(const other of this.views.values()){
+      if(source===other)continue
+      try {
+        for(const normal of planeNormals(source,other,pixel)){
+          if(sweep(source,other,pixel,normal,true))return true
+        }
+      }catch {continue}
+    }
+    return false
+  }
   private match(camera:CameraId,u:number,v:number) {
     const source=this.view(camera)
     source.bearing(u,v)
-    const matches=[]
+    const matches=[], failures:string[]=[]
     for(const [key,other] of this.views){
       if(other===source)continue
       try {matches.push({...triangulate(source,other,[u,v]),camera:key})}
-      catch {continue}
+      catch(error){if(error instanceof Error)failures.push(error.message)}
     }
-    if(!matches.length)throw Error('无法可靠匹配，请选择至少两个镜头可见的清晰细节')
+    if(!matches.length){
+      if(failures.includes(repeated))throw Error('出现多个相似特征，请避开重复图案')
+      if(failures.includes(epipolarMismatch))throw Error('双目极线偏差过大，请换点或核对标定')
+      if(failures.includes(occluded))throw Error('中心或周围细节不一致，请避开遮挡和轮廓')
+      if(failures.length&&failures.every(reason=>reason===weak))throw Error('纹理不足，请选择清晰的角点')
+      throw Error('无法可靠匹配，请选择至少两个镜头可见的清晰细节')
+    }
     // All estimates lie on the same source ray. Reject conflicting depths.
     const sorted=matches.slice().sort((a,b)=>a.range-b.range)
     const first=sorted[0],last=sorted[sorted.length-1]
@@ -334,6 +502,8 @@ export class PointMatcher {
     if(seed===null)throw Error(outOfView)
     const click=typeof seed==='object'?seed:undefined
     const sources=seed===undefined?cameras:[typeof seed==='string'?seed:seed.camera]
+    const deadline=performance.now()+900
+    let searched=0
     for(const camera of sources){
       const source=this.view(camera)
       if(click){
@@ -346,7 +516,11 @@ export class PointMatcher {
       }
       let selected:{target:XYZ,marks:Pixel[]}|undefined
       let near=Infinity,far=-Infinity
-      for(const {u,v} of candidates(source,click)){
+      const shortlist=candidates(source,click)
+      for(const [rank,{u,v}] of shortlist.entries()){
+        if(performance.now()>deadline)throw Error('自动搜索超时，请放大目标后选点')
+        searched++
+        if(!click&&rank>=2&&!this.plausible(source,[u,v]))continue
         let result
         try {result=this.confirmed(camera,u,v)}
         catch {continue}
@@ -361,6 +535,7 @@ export class PointMatcher {
       }
       if(selected)return selected
     }
+    if(!searched)throw Error('有效区域内缺少清晰角点，请选择纹理更丰富的区域')
     throw Error(click?'附近没有可靠的共视特征，请点击清晰的角点':'未找到可靠的共视特征，请在目标附近点选')
   }
 }

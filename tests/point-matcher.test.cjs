@@ -254,3 +254,133 @@ test('Do not snap a flat click between foreground and background to an arbitrary
   }
   assert.throws(()=>matcher.feature({camera:'head_left',u:960,v:128}),/深度/)
 })
+
+function testRig(w,h,f){
+  const l=lenses()
+  for(const k of ids){
+    l[k].image_size=[w,h]
+    l[k].K=[[f,0,w/2],[0,f,h/2],[0,0,1]]
+  }
+  return l
+}
+
+test('A weaker shared corner survives stronger, non-corresponding candidates in other tiles',()=>{
+  const w=960,h=768,l=testRig(w,h,500)
+  const a=new Uint8Array(w*h).fill(128), b=a.slice()
+  let seed=43
+  const sign=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)>>>31)?1:-1
+  function block(x,y,contrast,shared){
+    for(let v=y-24;v<=y+24;v++)for(let u=x-24;u<=x+24;u++){
+      const p=sign()*contrast
+      a[v*w+u]=128+p
+      b[v*w+u-60]=128+(shared?p:sign()*contrast)
+    }
+  }
+  for(let y=280;y<=460;y+=90)for(let x=390;x<=570;x+=90)block(x,y,100,false)
+  block(720,520,23,true)
+  const m=pair(a,b,l)
+  const {target,marks:[first,second]}=m.feature()
+  assert.ok(Math.hypot(first.u-720,first.v-520)<35)
+  close([first.u-second.u,first.v-second.v],[60,0],.15)
+  assert.ok(Math.abs(target[0]-1.1)<.004)
+})
+
+test('Small normal residuals in the head pair use image evidence in both directions',()=>{
+  const w=640,h=480,l=testRig(w,h,400)
+  let seed=43
+  const random=Uint8Array.from({length:w*h},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0
+    return seed>>>24
+  })
+  const a=new Uint8Array(random.length), kernel=[1,4,6,4,1]
+  for(let y=2;y<h-2;y++)for(let x=2;x<w-2;x++){
+    let t=0
+    for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++)
+      t+=random[(y+j)*w+x+i]*kernel[i+2]*kernel[j+2]
+    a[y*w+x]=Math.round(t/256)
+  }
+  function displaced(dy){
+    const b=a.map((_,i)=>Math.round((a[i+40+Math.floor(dy)*w]+a[i+40+Math.ceil(dy)*w])/2))
+    return pair(a,b,l)
+  }
+  for(const [camera,dy] of [['head_left',1.5],['head_right',-1]]){
+    const m=displaced(dy),left=camera==='head_left'
+    const {target,marks:[p,q]}=m.feature({camera,u:left?320:280,v:left?220:220-dy})
+    close(target,[1.30,.06,.53],.01)
+    close([p.u-q.u,p.v-q.v],left?[40,dy]:[-40,-dy],.25)
+    for(const obs of [p,q])assert.ok(Math.hypot(...m.project(obs.camera,target).map((v,i)=>v-[obs.u,obs.v][i]))<=1.5)
+  }
+  assert.throws(()=>displaced(4).feature({camera:'head_left',u:320,v:220}))
+})
+
+test('The normal search must reject competing peaks at distinct disparities',()=>{
+  const a=noise(), b=new Uint8Array(a.length)
+  for(const [dx,dy] of [[20,0],[80,1]]){
+    for(let y=90;y<151;y++)for(let x=130;x<191;x++)b[(y+dy)*width+x-dx]=a[y*width+x]
+  }
+  assert.throws(()=>pair(a,b).feature({camera:'head_left',u:160,v:120}),/相似|重复/)
+})
+
+test('No-corner frames provide a useful explanation',()=>{
+  const blank=new Uint8Array(width*height)
+  assert.throws(()=>pair(blank,blank).feature(),/纹理|角点/)
+})
+
+test('A horizontal surface viewed at a grazing angle matches despite nonconstant disparity',()=>{
+  // Views point along base X. A plane 240 mm below both cameras has
+  // disparity B / 0.24 * (v-cy), more than 20 pixels across a 41px patch.
+  const left=noise(), right=left.map((_,i)=>{
+    const u=i%width,v=Math.floor(i/width)
+    const x=u+(v-120)*.5,j=v*width+Math.floor(x)
+    return x>=0&&x<width-1?Math.round((left[j]+left[v*width+Math.ceil(x)])/2):0
+  })
+  const m=pair(left,right)
+  for(const [camera,u] of [['head_left',160],['head_right',130]]){
+    const result=m.feature({camera,u,v:180})
+    close(result.target,[.90,.06,.23],.006)
+    assert.equal(result.marks.length,2)
+    close([result.marks[1].u,result.marks[1].v],[290-u,180],.15)
+  }
+})
+
+test('A busy scene stops before starting another expensive candidate when time runs out',t=>{
+  const a=noise(),m=pair(a,shift(a,20))
+  let elapsed=0
+  t.mock.method(performance,'now',()=>{elapsed+=1000;return elapsed})
+  assert.throws(()=>m.feature(),/超时/)
+})
+
+test('A head click gives an epipolar guide only in the other head image, with no guessed depth',()=>{
+  const {headGuide}=require('../src/pointMatcher.ts')
+  const l=lenses()
+  const guide=headGuide({camera:'head_left',u:180,v:110},l)
+  assert.equal(guide.camera,'head_right')
+  assert.ok(guide.segments.length>0)
+  const p=guide.segments.flat()
+  assert.ok(p.every(([u,v])=>u>=0&&u<180&&Math.abs(v-110)<1e-6))
+  assert.ok(Math.min(...p.map(([x])=>x))<160 && Math.max(...p.map(([x])=>x))>160)
+  const reverse=headGuide({camera:'head_right',u:160,v:110},l)
+  assert.equal(reverse.camera,'head_left')
+  assert.ok(reverse.segments.flat().every(([u])=>u>160))
+  assert.equal(headGuide({camera:'wrist_left',u:150,v:130},l),null)
+  assert.equal(headGuide({camera:'head_left',u:-1,v:100},l),null)
+})
+
+test('Two different plane models must not silently select incompatible depths',()=>{
+  const left=noise(), click={camera:'head_left',u:160,v:180}
+  function scene(horizontal,frontal){
+    const right=left.map((_,i)=>{
+      const u=i%width,v=Math.floor(i/width)
+      if(frontal&&Math.abs(u-70)<=29)return left[i+90]
+      if(horizontal&&Math.abs(u-130)<=29){
+        const x=u+(v-120)*.5
+        return Math.round((left[v*width+Math.floor(x)]+left[v*width+Math.ceil(x)])/2)
+      }
+      return 0
+    })
+    return pair(left,right).feature(click)
+  }
+  assert.ok(Math.abs(scene(true,false).target[0]-.9)<.006)
+  assert.ok(Math.abs(scene(false,true).target[0]-.367)<.006)
+  assert.throws(()=>scene(true,true),/相似|冲突|不一致/)
+})
