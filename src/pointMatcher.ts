@@ -33,7 +33,7 @@ function matrix(a:number[][],n:number) {
   return Array.isArray(a)&&a.length===n&&a.every(row=>numbers(row,n))
 }
 
-class Projection {
+export class Projection {
   readonly origin:XYZ
   readonly right:XYZ
   readonly down:XYZ
