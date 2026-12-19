@@ -2,6 +2,7 @@ import type {Lens,Projection} from './pointMatcher'
 import type {XYZ} from './protocol'
 import type {DepthMap} from './depthSample'
 import type {disparityMap} from './denseStereo'
+import {estimateSurfaces} from './depthSurface.ts'
 
 type HeadPair<T>=Record<'head_left'|'head_right',T>
 const near=.18,far=3
@@ -13,16 +14,16 @@ function unit(a:XYZ):XYZ {
   return [a[0]/d,a[1]/d,a[2]/d]
 }
 
-function bilinear(p:Uint8Array,width:number,x:number,y:number){
-  const u=Math.floor(x),v=Math.floor(y),i=v*width+u
+function bilinear(p:Uint8Array,width:number,x:number,y:number,stride=1,channel=0){
+  const u=Math.floor(x),v=Math.floor(y),i=(v*width+u)*stride+channel,j=i+width*stride
   const a=x-u,b=y-v
-  return (1-b)*((1-a)*p[i]+a*p[i+1])+b*((1-a)*p[i+width]+a*p[i+width+1])
+  return (1-b)*((1-a)*p[i]+a*p[i+stride])+b*((1-a)*p[j]+a*p[j+stride])
 }
 
 /** Rectify the two head cameras, match horizontally, then return optical Z
  * and base_link XYZ at LEFT ORIGINAL image pixel centres. Z=0 is unknown. */
 export function computeHeadDepth(Camera:typeof Projection,lenses:HeadPair<Lens>,gray:HeadPair<Uint8Array>,
-    match:typeof disparityMap,maxWidth=480):DepthMap {
+    match:typeof disparityMap,maxWidth=480,rgb?:HeadPair<Uint8Array>):DepthMap {
   const left=new Camera('head_left',lenses.head_left)
   const right=new Camera('head_right',lenses.head_right)
   const origin=left.origin
@@ -64,9 +65,10 @@ export function computeHeadDepth(Camera:typeof Projection,lenses:HeadPair<Lens>,
   f=Math.max(f,.55*nominal)
   if(!Number.isFinite(minFactor)||maxFactor<=0)throw Error('无有效左目光线')
 
-  function rectify(eye:Projection,image:Uint8Array){
+  function rectify(eye:Projection,image:Uint8Array,source?:Uint8Array){
     if(!(image instanceof Uint8Array)||image.length!==eye.w*eye.h)throw Error('双目尺寸与标定不一致')
-    const pixels=new Uint8Array(n),valid=new Uint8Array(n)
+    if(rgb&&(!(source instanceof Uint8Array)||source.length!==image.length*3))throw Error('双目彩色图像尺寸无效')
+    const pixels=new Uint8Array(n),valid=new Uint8Array(n),colour=source?new Uint8Array(n*3):undefined
     const dx=eye.local(ex),dy=eye.local(ey),dir=eye.local(ez),uv:[number,number]=[0,0]
     // Separable triangular weights over the source footprint. At 4×
     // reduction this is a 5×5 set of bilinear samples two pixels apart.
@@ -78,36 +80,54 @@ export function computeHeadDepth(Camera:typeof Projection,lenses:HeadPair<Lens>,
       if(!eye.project(dir[0]+u*dx[0]+v*dy[0],dir[1]+u*dx[1]+v*dy[1],dir[2]+u*dx[2]+v*dy[2],uv))continue
       const [sx,sy]=uv
       if(sx<margin||sy<margin||sx>=eye.w-1-margin||sy>=eye.h-1-margin)continue
-      let sum=0
+      let sum=0,red=0,green=0,blue=0
       for(let j=-radius;j<=radius;j++)for(let k=-radius;k<=radius;k++){
         const tap=(radius+1-Math.abs(j))*(radius+1-Math.abs(k))
-        sum+=tap*bilinear(image,eye.w,sx+k*step,sy+j*step)
+        const tx=sx+k*step,ty=sy+j*step
+        sum+=tap*bilinear(image,eye.w,tx,ty)
+        if(source){
+          red+=tap*bilinear(source,eye.w,tx,ty,3,0)
+          green+=tap*bilinear(source,eye.w,tx,ty,3,1)
+          blue+=tap*bilinear(source,eye.w,tx,ty,3,2)
+        }
       }
       valid[i]=1
       pixels[i]=Math.round(sum/weight)
+      if(colour){
+        colour[i*3]=Math.round(red/weight)
+        colour[i*3+1]=Math.round(green/weight)
+        colour[i*3+2]=Math.round(blue/weight)
+      }
     }
-    return {pixels,valid}
+    return {pixels,valid,colour}
   }
-  const l=rectify(left,gray.head_left),r=rectify(right,gray.head_right)
+  const l=rectify(left,gray.head_left,rgb?.head_left),r=rectify(right,gray.head_right,rgb?.head_right)
   // A common principal point gives d=f*B/Zrect. Include the small change
   // of optical axis between rectified Z and physical left-camera Z.
   const minD=Math.max(1,Math.floor(f*B*minFactor/far)-1)
   const maxD=Math.min(width-1,Math.ceil(f*B*maxFactor/near)+1)
-  const disparity=match(l.pixels,r.pixels,l.valid,r.valid,width,height,minD,maxD)
+  const disparity=match(l.pixels,r.pixels,l.valid,r.valid,width,height,minD,maxD,l.colour,r.colour)
   if(!(disparity instanceof Float32Array)||disparity.length!==n)throw Error('视差图尺寸无效')
+  const surfaces=l.colour&&r.colour?
+    estimateSurfaces(disparity,l.colour,r.colour,l.valid,r.valid,width,height,minD,maxD):undefined
+  const estimatedZ=surfaces?new Float32Array(n):undefined
+  const estimatedSupport=surfaces?new Uint8Array(n):undefined
   const z=new Float32Array(n),xyz=new Float32Array(3*n)
   for(let i=0;i<n;i++){
     if(!axial[i])continue
     const x=Math.round(cx+f*rx[i]),y=Math.round(cy+f*ry[i])
     if(x<0||x>=width||y<0||y>=height)continue
-    // Do not interpolate between surfaces or across missing disparities.
-    const k=y*width+x,d=disparity[k]
+    const k=y*width+x,d=disparity[k]||surfaces?.inferred[k]||0
     if(!l.valid[k]||!(d>=minD&&d<=maxD)||x<d||!r.valid[k-Math.round(d)])continue
     const distance=f*B/d
     const depth=distance*axial[i]
     if(depth<near||depth>far)continue
-    z[i]=depth
+    if(disparity[k])z[i]=depth
+    else if(surfaces&&estimatedZ&&estimatedSupport){
+      estimatedZ[i]=depth
+      estimatedSupport[i]=surfaces.support[k]
+    }
     for(let j=0;j<3;j++)xyz[i*3+j]=origin[j]+distance*(ez[j]+rx[i]*ex[j]+ry[i]*ey[j])
   }
-  return {width,height,z,xyz,origin}
+  return {width,height,z,xyz,origin,estimatedZ,estimatedSupport}
 }

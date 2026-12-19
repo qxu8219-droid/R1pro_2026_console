@@ -23,6 +23,39 @@ const pair={head_left:camera(.22),head_right:camera(.1)}
 const blank=()=>({head_left:new Uint8Array(w*h),head_right:new Uint8Array(w*h)})
 const near=(x,y,eps=.00001)=>assert.ok(Math.abs(x-y)<eps,`${x} vs ${y}`)
 
+test('RGB rectification shares pixel centres and masks with the direct grayscale pass',()=>{
+  const rgb=blank()
+  for(const name of Object.keys(rgb))rgb[name]=Uint8Array.from({length:w*h*3},(_,i)=>
+    [i/3%w,Math.floor(i/3/w),name==='head_left'?150:210][i%3])
+  computeHeadDepth(Projection,pair,blank(),(l,r,lm,rm,width,height,min,max,lc,rc)=>{
+    const p=3*(30*width+47)
+    assert.equal(lc?.length,width*height*3)
+    assert.deepEqual([...lc.slice(p,p+3)],[95,61,150])
+    assert.deepEqual([...rc.slice(p,p+3)],[95,61,210])
+    assert.equal(lm[0],0)
+    assert.equal(lc[2],0)
+    return new Float32Array(width*height)
+  },160,rgb)
+  assert.throws(()=>computeHeadDepth(Projection,pair,blank(),disparityMap,160,blank()),/彩色/)
+})
+
+test('A hole on a supported plane has a separate camera Z and reconstructs on its own left ray',()=>{
+  const rgb={head_left:new Uint8Array(w*h*3).fill(120),head_right:new Uint8Array(w*h*3).fill(120)}
+  const p=140*w+220
+  const map=computeHeadDepth(Projection,pair,blank(),()=>{
+    const d=new Float32Array(w*h).fill(20)
+    for(let y=-7;y<=7;y++)d.fill(0,p+y*w-8,p+y*w+9)
+    return d
+  },480,rgb)
+  assert.equal(map.z[p],0)
+  near(map.estimatedZ?.[p],1.2)
+  assert.ok(map.estimatedSupport[p]>=4)
+  assert.equal(map.estimatedZ[p-10],0)
+  near(map.xyz[p*3],1.45)
+  near(map.xyz[p*3+1],-.14)
+  near(map.xyz[p*3+2],.43)
+})
+
 test('Rectified texture recovers axial Z and an off-axis point at original left-image coordinates',()=>{
   let seed=7
   const a=blank()
@@ -153,4 +186,72 @@ test('Downsampling suppresses fine stripes that would alias into a false matchin
     }
     return new Float32Array(width*height)
   },80)
+})
+
+// Keep true matches and inferred values independent even when an otherwise
+// untextured, sloping surface is supported by surrounding measurements.
+function holeScene({paint=()=>[104,112,126],peer=paint,d=x=>20+.07*(x-160),gap=(x,y)=>Math.abs(x-160)<12&&Math.abs(y-120)<12}={}){
+  const colours={head_left:new Uint8Array(w*h*3),head_right:new Uint8Array(w*h*3)}
+  const raw=new Float32Array(w*h)
+  for(let i=0;i<w*h;i++){
+    const x=i%w,y=Math.floor(i/w)
+    colours.head_left.set(paint(x,y),3*i)
+    colours.head_right.set(peer(x,y),3*i)
+    if(!gap(x,y))raw[i]=d(x,y)
+  }
+  return computeHeadDepth(Projection,pair,blank(),()=>raw,480,colours)
+}
+
+test('Opposing support interpolates disparity across small and medium gaps with bounded reach',()=>{
+  const map=holeScene()
+  for(let x=153;x<=168;x++)near(map.estimatedZ[120*w+x],24/(20+.07*(x-160)),.002)
+  assert.equal(holeScene({gap:(x,y)=>Math.abs(x-160)<75&&Math.abs(y-120)<75}).estimatedZ[120*w+160],0)
+})
+
+test('Surface estimates reject a colour island, missing side, occlusion and a step at constant colour',()=>{
+  const blue=[40,130,200],red=[210,58,120]
+  for(const scene of [
+    {paint:(x,y)=>Math.abs(x-160)<8&&Math.abs(y-120)<8?blue:red},
+    {peer:()=>red},
+    {gap:(x,y)=>x+y>=275},
+    {d:x=>x<160?15:25},
+    {gap:()=>true},
+    {d:x=>x===170?30:20,gap:(x,y)=>Math.abs(x-160)<9&&Math.abs(y-120)<9}
+  ])assert.equal(holeScene(scene).estimatedZ[120*w+160],0)
+})
+
+test('A flat foreground cannot inherit a similarly coloured but textured background in the other eye',()=>{
+  const patch=x=>[x,x,x]
+  const paint=(x,y)=>Math.abs(x-160)<12&&Math.abs(y-120)<12?patch(159):patch(155+(x*9+y*3)%13-6)
+  const peer=(x,y)=>paint(x+31,y)
+  const map=holeScene({paint,peer,d:()=>20})
+  assert.equal(map.estimatedZ[120*w+160],0)
+})
+
+test('A long smooth stripe needs independent support on both adjacent scanlines',()=>{
+  const stripe=holeScene({gap:x=>Math.abs(x-160)<30,d:()=>20})
+  const p=120*w+160
+  near(stripe.estimatedZ[p],1.2)
+  assert.equal(stripe.estimatedSupport[p],6)
+  const thin=holeScene({gap:(x,y)=>Math.abs(x-160)<30||y!==120,d:()=>20})
+  assert.equal(thin.estimatedZ[p],0)
+})
+
+test('Do not infer across a short masked right path or near a conflicting layer',()=>{
+  const p=120*w+160
+  const colour={head_left:new Uint8Array(w*h*3).fill(120),head_right:new Uint8Array(w*h*3).fill(120)}
+  for(const mask of [true,false]){
+    const map=computeHeadDepth(Projection,pair,blank(),(l,r,lm,rm)=>{
+      const d=new Float32Array(w*h).fill(20)
+      for(let y=-2;y<=2;y++)d.fill(0,p+y*w-2,p+y*w+3)
+      if(mask){
+        for(const step of [1,-1,w,-w,w-1,w+1,1-w,-1-w])rm[p-20+step]=0
+      }else{
+        // A nearby depth discontinuity just outside all eight search rays.
+        for(const step of [w+3,2*w+3,w+4])d[p+step]=27
+      }
+      return d
+    },480,colour)
+    assert.equal(map.estimatedZ[p],0)
+  }
 })

@@ -1,10 +1,11 @@
 import type {XYZ} from './protocol'
 
-/** Left optical Z and base_link points, row-major in metres. Z=0 means unknown. */
-export type DepthMap={width:number,height:number,z:Float32Array,xyz:Float32Array,origin:XYZ}
+/** Measured and inferred optical Z are disjoint. XYZ is in base_link, in metres. */
+export type DepthMap={width:number,height:number,z:Float32Array,xyz:Float32Array,origin:XYZ,
+  estimatedZ?:Float32Array,estimatedSupport?:Uint8Array}
 export class MissingCentre extends Error {}
 export type GridPoint={x:number,y:number}
-export type DepthSample=GridPoint & {target:XYZ,depth:number,range:number,support:number}
+export type DepthSample=GridPoint & {target:XYZ,depth:number,range:number,support:number,estimated?:true}
 
 function contains(map:DepthMap,{x,y}:GridPoint){
   const {width:w,height:h}=map
@@ -31,15 +32,20 @@ function surrounds(indices:number[],w:number,cx:number,cy:number){
   return true
 }
 
-/** Exact hover lookup. A hole must stay a hole, even next to a valid surface. */
-export function depthAt(map:DepthMap,p:GridPoint):DepthSample|null {
+/** Only the hover probe may request a labelled surface estimate. */
+export function depthAt(map:DepthMap,p:GridPoint,showEstimates=false):DepthSample|null {
   if(!contains(map,p))return null
   const {origin,xyz}=map,i=p.y*map.width+p.x
-  if(!valid(map,i))return null
+  const direct=valid(map,i)
+  const depth=direct?map.z[i]:map.estimatedZ?.[i]
+  const support=direct?1:map.estimatedSupport?.[i]
+  if(!direct&&(!showEstimates||map.z[i]!==0||!support||support<4))return null
+  if(!depth||depth<=0||!Number.isFinite(depth)||!support)return null
   const target:XYZ=[xyz[i*3],xyz[i*3+1],xyz[i*3+2]]
   const range=Math.hypot(target[0]-origin[0],target[1]-origin[1],target[2]-origin[2])
   if(!(range>0&&Number.isFinite(range)))return null
-  return {x:p.x,y:p.y,target,depth:map.z[i],range,support:1}
+  const result={x:p.x,y:p.y,target,depth,range,support}
+  return direct?result:{...result,estimated:true}
 }
 
 /** Use only the depth-connected patch at the click or box centre.

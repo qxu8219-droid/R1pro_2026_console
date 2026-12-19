@@ -36,6 +36,22 @@ test('A reliable click stays on the selected pixel, including the image border',
   assert.equal(sampleDepth(map,point(6,6)).y,6)
 })
 
+test('An inferred depth is opt-in and cannot contribute to direct or box support',()=>{
+  const map=scene(11,11,()=>.75)
+  const centre=point(5,5),n=map.z.length
+  const hit=depthAt(map,centre)
+  map.estimatedZ=map.z.slice()
+  map.estimatedSupport=new Uint8Array(n).fill(6)
+  map.z.fill(0)
+  assert.equal(depthAt(map,centre),null)
+  assert.deepEqual(depthAt(map,centre,true),{...hit,estimated:true,support:6})
+  assert.throws(()=>sampleDepth(map,point(0,0),point(10,10)),MissingCentre)
+  map.estimatedSupport.fill(0)
+  assert.equal(depthAt(map,centre,true),null)
+  map.z[60]=.75
+  assert.deepEqual(depthAt(map,centre,true),hit)
+})
+
 test('The centred cup wins over a much larger background, never averaging layers',()=>{
   const map=scene(25,23,(x,y)=>x>=10&&x<=14&&y>=8&&y<=14?.625:1.25)
   const a=point(2,1),b=point(22,21)
