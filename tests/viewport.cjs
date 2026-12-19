@@ -13,7 +13,7 @@ if (process.versions.electron) {
     win.loadURL('about:blank')
   })
 } else {
-  main().catch(e => {console.error(e);process.exitCode = 1})
+  main(true).then(()=>main(false)).catch(e => {console.error(e);process.exitCode = 1})
 }
 
 function mockRobot(status) {
@@ -62,11 +62,11 @@ function mockRobot(status) {
   }
 }
 
-async function main(){
+async function main(software){
   const { _electron:electron } = require('playwright-core')
   const profile = fs.mkdtempSync(path.join(os.tmpdir(),'r1-viewport-'))
   const app = await electron.launch({executablePath:require('electron'),args:[
-    __filename,'--user-data-dir='+profile,'--enable-unsafe-swiftshader',
+    __filename,'--user-data-dir='+profile,software?'--disable-webgl':'--enable-unsafe-swiftshader',
   ]})
   try {
     const page = await app.firstWindow()
@@ -114,6 +114,11 @@ async function main(){
     // Shader compilation can block the first React commit. Only give the
     // initial page load more time, not the simulated control deadlines.
     await badge('外观示意',{timeout:30000})
+    if(software){
+      assert.equal(await page.evaluate(()=>!!document.createElement('canvas').getContext('webgl2')),false)
+      await badge('软件渲染')
+      await page.getByText('无法显示 3D',{exact:false}).waitFor({state:'detached'})
+    }
     assert.equal(await page.evaluate(()=>window.fixture.requests.length),0)
     const baseline=await stableFrame()
     const idle=baseline.area
@@ -180,6 +185,38 @@ async function main(){
     const {area:restored}=await stableFrame(baseline)
     assert.ok(Math.abs(idle-restored)<idle*.02,`disconnect must restore the offline model (${idle} vs ${restored})`)
     assert.deepEqual(await page.evaluate(()=>window.fixture.commands),[])
+    if(software){
+      await click('视觉测量')
+      await click('模拟练习')
+      await click('自动选点')
+      const target=page.locator('.measure-lines circle').last()
+      await target.waitFor()
+      await page.waitForFunction(()=>Number(document.querySelector('.measure-lines circle:last-child')?.getAttribute('cy'))>0)
+      const position=()=>target.getAttribute('cy')
+      const first=await position()
+      await click('缩小')
+      await page.waitForFunction(y=>document.querySelector('.measure-lines circle:last-child')?.getAttribute('cy')!==y,first)
+      assert.notEqual(await position(),first,'camera zoom must move the overlay')
+      await click('重置视角')
+      await page.waitForFunction(y=>Math.abs(Number(document.querySelector('.measure-lines circle:last-child')?.getAttribute('cy'))-Number(y))<1,first)
+      assert.ok(Math.abs(Number(await position())-Number(first))<1)
+      assert.deepEqual(errors,[])
+      console.log('PASS · WebGL disabled, software model, pose updates and measurement overlay')
+      return
+    }
+    // Simulate the GPU process disappearing while the viewport is mounted.
+    // Already blocklisted GPUs exercise the startup fallback above.
+    if(!await page.getByText('软件渲染',{exact:true}).count()){
+      await page.locator('.canvas canvas').evaluate(canvas=>{
+        const extension=canvas.getContext('webgl2').getExtension('WEBGL_lose_context')
+        if(extension)extension.loseContext()
+        else canvas.dispatchEvent(new Event('webglcontextlost',{cancelable:true}))
+      })
+      await badge('软件渲染')
+      await stableFrame()
+      assert.ok(await page.locator('.canvas canvas').evaluate(canvas=>!!canvas.getContext('2d')))
+      assert.equal(await page.evaluate(()=>window.fixture.requests.length),3)
+    }
     // Run every interval while crossing each dismissal boundary. fastForward
     // would incorrectly simulate a stalled renderer.
     await page.clock.pauseAt(new Date(clockStart.getTime()+3600000))

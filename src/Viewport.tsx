@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js'
 import {createRobot} from './robot'
+import {softwareRenderer} from './softwareRenderer'
 import {interpolate, loadRobot, measuredPose, samePose, type LiveRobot, type Pose} from './urdf'
 import {cameraNames, fmt, type Status,type Reading,type Snapshot,type XYZ} from './protocol'
 
@@ -20,20 +21,32 @@ function disposeMeshes(group:THREE.Object3D) {
   materials.forEach(material=>material.dispose())
 }
 
-function sceneSetup(el: HTMLDivElement) {
+function sceneSetup(el: HTMLDivElement,onSoftware:()=>void,onFailure:()=>void) {
   const scene=new THREE.Scene()
   const cam=new THREE.OrthographicCamera(-1,1,1,-1,.01,40)
-  const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true})
-  renderer.setPixelRatio(Math.min(2,window.devicePixelRatio))
-  renderer.shadowMap.enabled=true
-  renderer.shadowMap.type=THREE.PCFShadowMap
-  const room=new RoomEnvironment()
-  const pmrem=new THREE.PMREMGenerator(renderer)
-  const env=pmrem.fromScene(room)
-  scene.environment=env.texture
-  scene.environmentIntensity=.4
-  pmrem.dispose()
-  room.dispose()
+  let renderer:THREE.WebGLRenderer|ReturnType<typeof softwareRenderer>
+  let env:THREE.WebGLRenderTarget|undefined
+  function fallback(){
+    const cpu=softwareRenderer(onFailure)
+    onSoftware()
+    return cpu
+  }
+  try{
+    const gpu=new THREE.WebGLRenderer({antialias:true,alpha:true})
+    gpu.setPixelRatio(Math.min(2,window.devicePixelRatio))
+    gpu.shadowMap.enabled=true
+    gpu.shadowMap.type=THREE.PCFShadowMap
+    const room=new RoomEnvironment()
+    const pmrem=new THREE.PMREMGenerator(gpu)
+    env=pmrem.fromScene(room)
+    scene.environment=env.texture
+    scene.environmentIntensity=.4
+    pmrem.dispose()
+    room.dispose()
+    renderer=gpu
+  }catch{
+    renderer=fallback()
+  }
   const hemi=new THREE.HemisphereLight(0xf4f8ff,0x9caeba,1.55)
   const sun=new THREE.DirectionalLight(0xfffaf4,2.1)
   sun.position.set(-3,5,4)
@@ -70,11 +83,13 @@ function sceneSetup(el: HTMLDivElement) {
   ctrl.minZoom=.65
   ctrl.maxZoom=2.6
   ctrl.maxPolarAngle=Math.PI/2-.02
-  let project:(()=>void)|undefined, fit:(()=>void)|undefined
+  let project:((camera:THREE.Camera)=>void)|undefined, fit:(()=>void)|undefined
   const render=()=>{
-    if(!el.clientWidth||!el.clientHeight)return
-    renderer.render(scene,cam)
-    project?.()
+    if(document.hidden||!el.clientWidth||!el.clientHeight)return
+    if(renderer instanceof THREE.WebGLRenderer){
+      renderer.render(scene,cam)
+      project?.(cam)
+    }else renderer.render(scene,cam,project)
   }
   // Project through the actual base_link including its floor offset. Screen
   // space strokes keep a constant width and stay visible through the model.
@@ -104,9 +119,9 @@ function sceneSetup(el: HTMLDivElement) {
     }
     const lines=overlay.querySelectorAll('line')
     const dots=overlay.querySelectorAll('circle')
-    project=()=>{
+    project=camera=>{
       const xy=points.map(p=>{
-        const {x,y}=p.clone().project(cam)
+        const {x,y}=p.clone().project(camera)
         return [String((x+1)*el.clientWidth/2),String((1-y)*el.clientHeight/2)]
       })
       lines.forEach((line,i)=>{
@@ -133,6 +148,7 @@ function sceneSetup(el: HTMLDivElement) {
     scene.remove(exact.group)
     disposeMeshes(exact.group)
     exact=null
+    if(!(renderer instanceof THREE.WebGLRenderer))renderer.clearModel()
     robot.visible=true
     render()
   }
@@ -157,6 +173,21 @@ function sceneSetup(el: HTMLDivElement) {
     render()
   }
   ctrl.addEventListener('change',render)
+  // Keep the loaded URDF, current camera and overlay if a GPU context
+  // disappears after startup. Only the drawing surface changes.
+  function loseContext(){
+    try{
+      const cpu=fallback()
+      ctrl.disconnect()
+      renderer.domElement.replaceWith(cpu.domElement)
+      renderer.dispose()
+      renderer=cpu
+      ctrl.connect(renderer.domElement)
+      resize()
+    }catch{onFailure()}
+  }
+  if(env)renderer.domElement.addEventListener('webglcontextlost',loseContext,{once:true})
+  document.addEventListener('visibilitychange',render)
   el.append(renderer.domElement)
   const ro=new ResizeObserver(resize)
   ro.observe(el)
@@ -238,7 +269,9 @@ function sceneSetup(el: HTMLDivElement) {
       ctrl.dispose()
       disposeMeshes(scene)
       sun.shadow.dispose()
-      env.dispose()
+      env?.dispose()
+      renderer.domElement.removeEventListener('webglcontextlost',loseContext)
+      document.removeEventListener('visibilitychange',render)
       renderer.dispose()
       renderer.domElement.remove()
     }
@@ -280,6 +313,7 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
   const overlay=useRef<SVGSVGElement>(null)
   useLayoutEffect(()=>setWide(false),[vision])
   const [failed,setFailed]=useState(false)
+  const [software,setSoftware]=useState(false)
   const [model,setModel]=useState<'idle'|'loading'|'ready'|'error'>('idle')
   const [sync,setSync]=useState<'waiting'|'live'|'frozen'>('waiting')
   const [attempt,retry]=useState(0)
@@ -298,7 +332,7 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
   // switch nor a new status should start a second SDK download.
   useLayoutEffect(()=>{
     if(!el.current)return
-    try { studio.current=sceneSetup(el.current) }
+    try { studio.current=sceneSetup(el.current,()=>setSoftware(true),()=>setFailed(true)) }
     catch { setFailed(true) }
     return ()=>{studio.current?.dispose();studio.current=null}
   },[])
@@ -384,9 +418,10 @@ export function Viewport({status,online,visible,pending,report,onBusy,vision,rea
           {model==='loading'?'正在加载实时模型':!active?'外观示意':sync==='live'?'关节同步':
             sync==='frozen'?'姿态已冻结':'外观示意 · 等待关节反馈'}
         </span>}
+        {software&&!failed&&<span className="badge" title="WebGL 不可用，使用本机 CPU 绘制三维模型">软件渲染</span>}
         {connected&&model==='error'&&<button disabled={status.enabled||pending||status.data.state.mode!=='disarmed'} onClick={()=>retry(i=>i+1)}>重试加载模型</button>}
       </div>
-      {failed&&<div className="camera-empty">无法显示 3D，请检查 WebGL 支持</div>}
+      {failed&&<div className="camera-empty">无法显示 3D，图形和软件渲染均不可用</div>}
       <div className="viewport-tools">
         <button aria-label="放大" onClick={()=>studio.current?.zoom(1.15)}><Plus/></button>
         <button aria-label="缩小" onClick={()=>studio.current?.zoom(1/1.15)}><Minus/></button>
