@@ -40,11 +40,20 @@ export function triangulate(geometry:Geometry, clicks:Pixel[]):XYZ {
   return target
 }
 
-export type PointQuery={mode:'auto',seed?:CameraId|Pixel}|{mode:'manual',clicks:Pixel[]}
+export type PointQuery={mode:'auto',seed?:CameraId|Pixel}|{mode:'manual'|'refine',clicks:Pixel[]}
 export type PointMatch={target:XYZ,marks:Pixel[]}
 
 // The marker positions and XYZ always belong to the same measurement.
-export function locate(geometry:Geometry & {feature:(seed?:CameraId|Pixel)=>PointMatch},query:PointQuery):PointMatch {
+export function locate(geometry:Geometry & {feature:(seed?:CameraId|Pixel)=>PointMatch},
+    query:PointQuery, refine?:(clicks:Pixel[])=>Pixel[]):PointMatch {
   if(query.mode==='auto')return geometry.feature(query.seed)
-  return {target:triangulate(geometry,query.clicks),marks:query.clicks}
+  if(query.mode==='manual')return {target:triangulate(geometry,query.clicks),marks:query.clicks}
+  if(!refine)throw Error('双目精修尚未就绪')
+  const marks=refine(query.clicks)
+  const target=triangulate(geometry,marks)
+  for(const p of marks){
+    const [x,y]=geometry.project(p.camera,target)
+    if(Math.hypot(p.u-x,p.v-y)>1.5)throw Error('精修后仍有偏差，请放大检查左右目选点')
+  }
+  return {target,marks}
 }

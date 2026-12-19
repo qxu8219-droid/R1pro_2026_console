@@ -177,5 +177,14 @@ export function createDemo(){
     if(marks.length<2||marks[0].camera!==source)throw Error('请选择至少两个镜头可见的特征点')
     return {target,marks}
   }
-  return {images,width,height,point,ray,project,feature}
+  function refine([a,b]:Pixel[]){
+    const hit=point(a.camera,a.u,a.v)
+    if(!hit)throw Error('请点击物品表面或工作台')
+    const [u,v]=project(b.camera,hit)
+    const other=point(b.camera,u,v)
+    if(!other||Math.hypot(u-b.u,v-b.v)>16||other.some((x,i)=>Math.abs(x-hit[i])>1e-6))
+      throw Error('请在左右目中标记同一个细节')
+    return [a,{camera:b.camera,u,v}]
+  }
+  return {images,width,height,point,ray,project,feature,refine}
 }
