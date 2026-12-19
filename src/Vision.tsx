@@ -1,14 +1,15 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent} from 'react'
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type KeyboardEvent} from 'react'
 import {CameraOff,Crosshair,Focus,Grid2X2,LoaderCircle,Maximize2,RefreshCw,ScanLine,ScanSearch,X} from 'lucide-react'
 import {cameraNames,fresh,motionBusy,type CameraId,type Reading,type Snapshot,type Status,type XYZ} from './protocol'
 import {createDemo} from './measurementDemo'
 import {LocalMeasurement} from './localMeasurement'
+import {headGuide} from './pointMatcher'
 import {locate,type Pixel,type PointQuery} from './triangulate'
 import './vision.css'
 
 const cameras=Object.keys(cameraNames) as CameraId[]
 type Selection = {marks:Pixel[], reading?:Reading, error?:string, matching?:boolean,
-  automatic?:boolean, snapped?:boolean}
+  automatic?:boolean, snapped?:boolean, refined?:boolean}
 
 function practiceFrame(s:Status, demo:ReturnType<typeof createDemo>):Snapshot {
   const f=s.data.feedback
@@ -164,6 +165,9 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
   // Corrections replace a mark in place: the first selected camera stays
   // the reference even if a later manual correspondence was incorrect.
   const anchor=manual?marks[0]:undefined
+  const headPair=manual&&marks.length===2&&marks.every(p=>p.camera.startsWith('head'))
+  const guide=useMemo(()=>anchor&&frame&&!selection.automatic?headGuide(anchor,frame.lenses,demo):null,
+    [anchor,frame,demo,selection.automatic])
   function pick(pixel:Pixel){
     if(!frame||controlling||loading||matching)return
     if(!manual)return void measure({mode:'auto',seed:pixel})
@@ -180,29 +184,36 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
   async function measure(query:PointQuery){
     if(!frame||controlling||loading||matching)return
     setFailure('')
-    const automatic=query.mode==='auto'
-    const seed=automatic&&typeof query.seed==='object'?query.seed:undefined
-    const pendingMarks=automatic?(seed?(manual?marks:[seed]):[]):query.clicks
-    const request={marks:pendingMarks,matching:true}
+    const automatic=query.mode!=='manual'
+    const seed=query.mode==='auto'&&typeof query.seed==='object'?query.seed:undefined
+    const pendingMarks=query.mode==='auto'?(seed?(manual?marks:[seed]):[]):query.clicks
+    // Retrying the same user marks must never erase a valid manual result.
+    // Moving a mark or measuring a new object must never inherit that result.
+    const previous=automatic&&manual&&selection.reading?selection:undefined
+    const request={...previous,marks:pendingMarks,matching:true,error:undefined}
     select(request)
     const finish=(next:Selection)=>select(current=>current===request?next:current)
     try {
-      const result=demo?locate(demo,query):await local.current?.point(query)
+      const result=demo?locate(demo,query,demo.refine):await local.current?.point(query)
       if(!result)throw Error('请先采集一组画面')
       const {target,marks:matched}=result
       const snapped=!!seed&&Math.hypot(matched[0].u-seed.u,matched[0].v-seed.v)>.5
-      finish({marks:matched,automatic,snapped,reading:{target,left:frame.left,right:frame.right}})
+      finish({marks:matched,automatic,snapped,refined:query.mode==='refine',reading:{target,left:frame.left,right:frame.right}})
     } catch(error){
-      finish({marks:manual?pendingMarks:[],error:error instanceof Error?error.message:'无法定位选点'})
+      const reason=error instanceof Error?error.message:'无法定位选点'
+      if(previous)finish({...previous,error:(previous.automatic?'保留原测量':'保留手动估算')+' · '+reason})
+      else finish({marks:manual?pendingMarks:[],error:reason})
     }
   }
   if(!visible)return null
   const badge=pending?'申请控制中':controlling?'已使能':demo?'模拟场景':frame?'本地锁定':previewing?'仅预览 · 不可测量':!s?'未连接':'只读'
   const error=controlling?blocked:failure?(frame?'更新失败，已保留原图。':'')+failure:selection.error||(!frame&&blocked)
   const tip=loading?'正在采集新的同步画面，请保持机器人与场景静止':matching?'正在核对各视角中的特征…':
+    selection.refined?'双目精修完成，请核对左右目十字标记是否在同一处。':
     selection.automatic?`${selection.snapped?'已吸附到附近特征，':''}${marks.length} 个视角匹配到同一点。请核对十字标记是否在目标上。`:
-    manual?(anchor?`可点“自动补点”，以${cameraNames[anchor.camera]}的标记为准匹配其他画面`:
-      '在任一画面标记一个点，再自动补点或手动选择其他视角'):
+    headPair?'左右目已给出手动估算，可点“双目精修”核对两处标记。':
+    manual?(anchor?(guide?'沿另一目黄线找同一细节，方向键可逐像素微调。':'在另一画面标记同一处细节，方向键可微调位置。'):
+      '先在头部左目和右目各点一次同一细节，或只点一个点再自动补点。'):
     '点击目标附近即可匹配，或点“自动选点”让控制台选一个清晰特征'
   return <>
     <section className="panel vision-work">
@@ -222,18 +233,23 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
           {['单击匹配','多图选点'].map((label,i)=><button key={label} aria-pressed={manual===!!i}
             disabled={loading||matching} onClick={()=>{if(manual!==!!i){setManual(!!i);clear()}}}>{label}</button>)}
         </div>
-        <button className="auto-feature" disabled={loading||matching||!frame||controlling}
+        {headPair&&<button className="auto-feature" disabled={loading||matching||controlling}
+          title="固定首点，在另一标记附近校正匹配位置" onClick={()=>measure({mode:'refine',clicks:marks})}>
+          <ScanSearch size={16}/>双目精修
+        </button>}
+        {(!headPair||!reading)&&<button className="auto-feature" disabled={loading||matching||!frame||controlling}
           title={anchor?`以${cameraNames[anchor.camera]}的标记为准，替换其他视角的选点`:zoom?'从放大的画面选择一个共视特征':'从四路画面中寻找一个可测量的共视特征'}
           onClick={()=>measure({mode:'auto',seed:anchor??zoom??undefined})}>
-          <ScanSearch size={16}/>{anchor?'自动补点':'自动选点'}
-        </button>
+          <ScanSearch size={16}/>{headPair?'仅用首点':anchor?'自动补点':'自动选点'}
+        </button>}
         {frame&&<span className="push" title={demo?'模拟画面':`四路最大时间差 ${frame.skewMs.toFixed(2)} ms`}>
           {demo?'模拟工作台':<time dateTime={new Date(frame.capturedAt).toISOString()}>
             {new Date(frame.capturedAt).toLocaleTimeString('zh-CN',{hour12:false})} 拍摄</time>} · 非实时
         </span>}
       </div>
       <div className={'vision-grid'+(zoom?' single':'')}>
-        {cameras.map(camera=><CameraTile key={camera} frame={frame} preview={previewing?preview[camera]:undefined} camera={camera} zoom={zoom} setZoom={setZoom}
+        {cameras.map(camera=><CameraTile key={camera} manual={manual} frame={frame} preview={previewing?preview[camera]:undefined} camera={camera} zoom={zoom} setZoom={setZoom}
+          guide={guide?.camera===camera?guide.segments:undefined}
           match={marks[0]?.camera===camera?'source':selection.automatic?'matched':undefined}
           pixel={marks.find(p=>p.camera===camera)} loading={loading} pick={pick} failed={()=>setFailure('无法显示原图，请重新采集')}/>)}
       </div>
@@ -241,32 +257,81 @@ export function Vision({status:s,received,pending,loadingModel,simulate,onReadin
         {loading||matching?<LoaderCircle className="spin"/>:<Focus/>}{error||tip}
       </div>
     </section>
-    <Results reading={reading} marks={marks}/>
+    <Results reading={reading} marks={marks} manual={manual&&!selection.automatic}/>
   </>
 }
 
-function CameraTile({frame,preview,camera,zoom,setZoom,pixel,match,loading,pick,failed}:{
-  frame?:Snapshot,preview?:string,camera:CameraId,zoom:CameraId|null,setZoom:(id:CameraId|null)=>void,
+function CameraTile({frame,preview,camera,zoom,setZoom,pixel,match,loading,pick,failed,manual,guide}:{
+  guide?:[number,number][][],manual:boolean,frame?:Snapshot,preview?:string,camera:CameraId,zoom:CameraId|null,setZoom:(id:CameraId|null)=>void,
   pixel?:Pixel,match?:'source'|'matched',loading?:boolean,pick:(p:Pixel)=>void,failed:()=>void
 }){
   const [width,height]=frame?.sizes[camera]??[1,1]
   const active=pixel?.camera===camera
   const nearTop=active&&pixel.v<height*.27
   const label=cameraNames[camera]
-  function click(e:MouseEvent<HTMLImageElement>){
+  const glass=useRef<HTMLCanvasElement>(null)
+  function hideMagnifier(){if(glass.current)glass.current.hidden=true}
+  function position(e:MouseEvent<HTMLImageElement>){
     const image=e.currentTarget
     if(!image.complete||image.naturalWidth!==width||image.naturalHeight!==height)return
     const rect=image.getBoundingClientRect()
     const scale=Math.min(rect.width/width,rect.height/height)
     const u=(e.clientX-rect.left-rect.width/2)/scale+width/2
     const v=(e.clientY-rect.top-rect.height/2)/scale+height/2
-    if(u>=0&&u<width&&v>=0&&v<height)pick({camera,u,v})
+    if(u>=0&&u<width&&v>=0&&v<height)return {camera,u,v}
+  }
+  function click(e:MouseEvent<HTMLImageElement>){
+    const p=position(e)
+    if(p)pick(p)
+  }
+  // The loupe samples the original JPEG, not a screenshot of the scaled tile.
+  function magnify(image:HTMLImageElement,p:Pixel|undefined){
+    const canvas=glass.current
+    if(!canvas)return
+    canvas.hidden=!p
+    if(!p)return
+    canvas.classList.toggle('on-left',p.u>width/2)
+    const ctx=canvas.getContext('2d')
+    if(!ctx)return
+    const n=canvas.width
+    ctx.shadowBlur=0
+    ctx.fillStyle='#182331'
+    ctx.fillRect(0,0,n,n)
+    ctx.drawImage(image,p.u-30,p.v-30,60,60,0,0,n,n)
+    ctx.strokeStyle='#fff'
+    ctx.lineWidth=3
+    ctx.shadowColor='black'
+    ctx.shadowBlur=4
+    ctx.beginPath()
+    for(const dir of [-1,1]){
+      ctx.moveTo(n/2+dir*6,n/2);ctx.lineTo(n/2+dir*25,n/2)
+      ctx.moveTo(n/2,n/2+dir*6);ctx.lineTo(n/2,n/2+dir*25)
+    }
+    ctx.stroke()
+  }
+  function nudge(e:KeyboardEvent<HTMLImageElement>){
+    if(!manual||!pixel||!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return
+    e.preventDefault()
+    e.stopPropagation()
+    const u=pixel.u+Number(e.key==='ArrowRight')-Number(e.key==='ArrowLeft')
+    const v=pixel.v+Number(e.key==='ArrowDown')-Number(e.key==='ArrowUp')
+    if(u>=0&&u<width&&v>=0&&v<height){
+      magnify(e.currentTarget,{camera,u,v})
+      pick({camera,u,v})
+    }
   }
   return <div className={'vision-tile'+(active?' selected '+(match??'manual'):'')+(nearTop?' marker-high':'')} hidden={!!zoom&&zoom!==camera}>
     {frame?<img key={frame.id} src={frame.images[camera]} alt={label+'测量快照'} draggable={false} onClick={click}
+      tabIndex={manual?0:undefined} onKeyDown={nudge} onMouseMove={e=>magnify(e.currentTarget,position(e))}
+      onMouseLeave={hideMagnifier} onBlur={hideMagnifier}
       onError={failed} onLoad={({currentTarget:img})=>{
         if(img.naturalWidth!==width||img.naturalHeight!==height)failed()
       }}/>:preview?<img className="vision-preview" src={preview} alt={label+'预览'} draggable={false}/>:loading?<LoaderCircle className="spin"/>:<CameraOff/>}
+    {guide&&<svg className="epipolar-guide" viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+      {guide.map((p,i)=><polyline key={i} points={p.map(([x,y])=>`${x.toFixed(2)},${y.toFixed(2)}`).join(' ')}
+        fill="none" stroke="#ffdf57" strokeWidth="1.6" strokeDasharray="7 4" vectorEffect="non-scaling-stroke"/>)}
+    </svg>}
+    {frame&&manual&&<canvas key={'glass-'+frame.id} aria-hidden="true" hidden className="vision-magnifier" width={216} height={216} ref={glass}/>}
     {active&&<svg className="point-marker" viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
       <g transform={`translate(${pixel.u} ${pixel.v}) scale(${width/(zoom?900:460)})`} stroke="white" strokeWidth="2" fill="none">
         <circle r="10"/><path d="M-17 0H-5M5 0H17M0-17V-5M0 5V17"/><circle r="3" fill="#ff9e25" stroke="none"/>
@@ -279,11 +344,11 @@ function CameraTile({frame,preview,camera,zoom,setZoom,pixel,match,loading,pick,
   </div>
 }
 
-function Results({reading,marks}:{reading?:Reading,marks:Pixel[]}){
+function Results({reading,marks,manual}:{reading?:Reading,marks:Pixel[],manual:boolean}){
   const source=marks.length===1?cameraNames[marks[0].camera]:marks.length?`${marks.length} 个视角`:''
   const axes=['X','Y','Z']
   return <section className="panel point-results" aria-label="测量结果">
-    <h2><ScanLine/>测量结果<small className="push">{source?source+' · ':''}mm</small></h2>
+    <h2><ScanLine/>{reading&&manual?'手动估算':'测量结果'}<small className="push">{source?source+' · ':''}mm</small></h2>
     <h3>拍摄时目标坐标 <small>base_link</small></h3>
     <div className="point-coordinates">
       {axes.map((axis,i)=><div key={axis}><span>{axis}</span><strong>{reading?Math.round(reading.target[i]*1000):'—'}</strong></div>)}
