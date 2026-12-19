@@ -54,12 +54,18 @@ function fixture(status) {
       for(let i=0;i<texture.data.length;i+=4){
         seed=(Math.imul(seed,1664525)+1013904223)>>>0
         texture.data.fill(seed>>>24,i,i+3)
+        if(window.fixture.cup){
+          // Blue face with texture only around a flat unmeasurable centre.
+          const r=Math.hypot(i/4%800-400,Math.floor(i/3200)-200)
+          const value=r>36?((seed>>>27)-16):0
+          texture.data.set(r<78?[35+value,110+value,210+value]:[190,190,190],i)
+        }
         texture.data[i+3]=255
       }
       const images={}, lenses={}
       for(const [index,name] of cameras.entries()){
         ctx.clearRect(0,0,800,400)
-        if(index<2)ctx.putImageData(texture,-40*index,0)
+        if(index<2)ctx.putImageData(texture,-(window.fixture.cup?60:40)*index,0)
         images[name]=canvas.toDataURL('image/jpeg',.92)
         lenses[name]={model:index<2?'opencv_pinhole_rational_8d':'opencv_fisheye_equidistant_4d',
           image_size:[800,400],K:[[400,0,400],[0,400,200],[0,0,1]],D:Array(index<2?8:4).fill(0),
@@ -113,6 +119,34 @@ async function main() {
     assert.equal(boxes[0].x,boxes[2].x)
     assert.ok(boxes[0].right<=boxes[1].x && boxes[0].bottom<=boxes[2].y)
     assert.ok(await page.evaluate(()=>document.querySelector('main').scrollWidth<=document.querySelector('main').clientWidth))
+    const depthCanvas=page.getByRole('img',{name:'头部左目深度图'})
+    await click('深度图')
+    await depthCanvas.waitFor({timeout:15000})
+    const cameraValues=page.locator('.camera-depth strong')
+    const centre=await depthCanvas.boundingBox()
+    await depthCanvas.click()
+    await overlay.waitFor()
+    assert.ok((await values(cameraValues)).every(x=>Math.abs(x-774)<5))
+    assert.ok((await values(distances)).every(x=>Math.abs(x-361)<6))
+    assert.equal(await cameraValues.count(),2)
+    await click('原图')
+    const cx=centre.x+centre.width/2,cy=centre.y+centre.height/2
+    await page.mouse.move(cx-23,cy-20)
+    await page.mouse.down()
+    await page.mouse.move(cx+23,cy+20,{steps:4})
+    await page.mouse.up()
+    await page.getByText('框选估算',{exact:false}).first().waitFor()
+    assert.ok(Math.abs((await values(result))[2]-840)<3)
+    await click('纯深度')
+    const boxReading=await values(cameraValues)
+    await click('增强对比')
+    assert.deepEqual(await values(cameraValues),boxReading)
+    await page.mouse.move(centre.x+4,centre.y+4)
+    await page.getByText('指针处无有效深度',{exact:true}).waitFor()
+    await page.mouse.click(centre.x+4,centre.y+4)
+    await page.waitForFunction(()=>!document.querySelector('.measure-lines'))
+    assert.ok((await cameraValues.first().textContent()).includes('—'))
+    await click('四宫格')
     // No clicks on camera frames are required for a scene-wide feature.
     const auto=page.getByRole('button',{name:'自动选点',exact:true})
     await auto.click()
@@ -120,6 +154,12 @@ async function main() {
     assert.equal(await marker.count(),4)
     assert.equal(await page.locator('.vision-tile.source').count(),1)
     assert.deepEqual(await values(result),[590,0,840])
+    await click('深度图')
+    await depthCanvas.waitFor()
+    assert.deepEqual(await values(result),[590,0,840],'compare with depth without discarding the original point')
+    await page.locator('.depth-picture .comparison-point').waitFor()
+    await click('四宫格')
+    assert.equal(await marker.count(),4)
     await click('清除选点')
     for (const name of ['头部左目','头部右目','左腕','右腕']) {
       await camera(name).click()
@@ -138,6 +178,10 @@ async function main() {
     await click('多图选点')
     await camera('右腕').click()
     assert.equal(await marker.count(),1)
+    await click('深度图')
+    await depthCanvas.waitFor()
+    await click('四宫格')
+    assert.equal(await marker.count(),1,'inspecting depth keeps the first manual mark')
     await click('自动补点')
     await overlay.waitFor()
     assert.equal(await marker.count(),4)
@@ -171,12 +215,32 @@ async function main() {
     await page.evaluate(()=>{window.fixture.delay=false;window.fixture.pending.finish()})
     await camera('左腕').waitFor()
     await page.getByText('拍摄时姿态',{exact:true}).waitFor()
+    // Dense stereo runs on the same JPEGs, without a further capture.
+    await click('深度图')
+    await depthCanvas.waitFor({timeout:15000})
+    const head=await depthCanvas.boundingBox()
+    await page.mouse.click(head.x+head.width*.75,head.y+head.height*.5)
+    await overlay.waitFor()
+    const [z,range]=await values(cameraValues)
+    assert.ok(Math.abs(z-1200)<35 && Math.abs(range-1342)<40,'off-axis Z and range must be distinct: '+[z,range])
+    const [px,py,pz]=await values(result)
+    assert.ok(Math.abs(px-1250)<35 && Math.abs(py+540)<35 && Math.abs(pz-450)<18)
+    const [dl,dr]=await values(distances)
+    assert.ok(await page.locator('.depth-controls time').isVisible(),'depth shows the original capture time')
+    assert.ok(Math.abs(dl-Math.hypot(px-400,py-300,pz-1000))<2)
+    assert.ok(Math.abs(dr-Math.hypot(px-300,py+100,pz-700))<2)
+    await click('四宫格')
+    await click('清除选点')
     // Only the two head cameras have texture in these decoded JPEGs.
     await auto.click()
     await overlay.waitFor()
     assert.equal(await marker.count(),2)
     for(const name of ['左腕','右腕'])assert.equal(await page.locator('.vision-tile').filter({has:camera(name)}).locator('.point-marker').count(),0)
     assert.ok(Math.abs((await values(result))[0]-1250)<12)
+    await click('投影参考')
+    assert.equal(await page.locator('.vision-tile .projected-point').count(),2)
+    assert.equal(await marker.count(),2,'unverified projections must not become matching evidence')
+    await click('投影参考')
     await click('放大左腕')
     await auto.click()
     await page.waitForFunction(()=>!!document.querySelector('.vision-hint.warn'))
@@ -310,7 +374,7 @@ async function main() {
     assert.equal(await overlay.count(),0)
     await page.evaluate(()=>{
       const f=window.fixture
-      f.error=null;f.missingGrip=true
+      f.error=null;f.missingGrip=true;f.cup=true
       delete f.status.data.feedback.gripper_right
       delete f.status.data.ros.feedback_age_s.gripper_right
     })
@@ -319,10 +383,24 @@ async function main() {
     await click('重新采集')
     await camera('左腕').waitFor()
     await page.getByText('缺少开度的指爪已隐藏').waitFor()
+    await click('深度图')
+    await depthCanvas.waitFor({timeout:15000})
+    await click('纯深度')
+    await depthCanvas.hover()
+    await page.getByText('指针处无有效深度',{exact:true}).waitFor()
+    const cup=await depthCanvas.boundingBox()
+    await page.mouse.move(cup.x+.36*cup.width,cup.y+.22*cup.height)
+    await page.mouse.down()
+    await page.mouse.move(cup.x+.64*cup.width,cup.y+.78*cup.height,{steps:6})
+    await page.mouse.up()
+    assert.match(await page.locator('.vision-hint').innerText(),/框内同色表面估算/)
+    assert.ok(Math.abs((await values(cameraValues))[0]-800)<25,'new frame uses its own parallax, not the previous plane')
+    await depthCanvas.hover()
+    await page.getByText('指针处无有效深度',{exact:true}).waitFor()
     await page.evaluate(()=>window.fixture.end())
     assert.ok(await page.evaluate(()=>window.fixture.calls.every(c=>typeof c==='string')),'measurement does not issue commands')
     assert.deepEqual(errors,[])
-    console.log('PASS · four views, XYZ, both distances, 3D overlay, local worker, manual rays, persistence and cancellation')
+    console.log('PASS · four views, XYZ, distances, 3D overlay, local stereo, colour-guided box, manual rays, persistence and cancellation')
   } finally {
     await app.close()
     fs.rmSync(profile,{recursive:true,force:true})

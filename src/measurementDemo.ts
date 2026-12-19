@@ -188,3 +188,20 @@ export function createDemo(){
   }
   return {images,width,height,point,ray,project,feature,refine}
 }
+
+// The practice depth is the visible surface of the synthetic scene. It
+// demonstrates the depth convention, not the accuracy of stereo matching.
+export function demoDepth(){
+  const camera=makeView('head_left')
+  const w=400,h=320,origin=views.head_left
+  const z=new Float32Array(w*h), xyz=new Float32Array(3*w*h)
+  const axis=camera.direction(width/2,height/2)
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const hit=camera.pick((x+.5)*width/w,(y+.5)*height/h)
+    if(!hit)continue
+    const i=y*w+x
+    z[i]=(hit[0]-origin[0])*axis.x+(hit[1]-origin[1])*axis.y+(hit[2]-origin[2])*axis.z
+    xyz.set(hit,3*i)
+  }
+  return {width:w,height:h,z,xyz,origin}
+}

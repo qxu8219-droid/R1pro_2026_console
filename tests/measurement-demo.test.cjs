@@ -81,3 +81,17 @@ test('Only reprojected surfaces visible along their own ray receive a marker',()
   for(const bad of [{camera:'head_left',u:100,v:260},{camera:'head_left',u:0,v:0},
       {camera:'head_left',u:NaN,v:10},'unknown'])assert.throws(()=>demo.feature(bad))
 })
+
+test('Depth is camera-axis Z; the Euclidean range at an off-axis pixel is longer',()=>{
+  const {demoDepth}=require('../src/measurementDemo.ts')
+  const map=demoDepth()
+  const x=Math.floor(map.width/2),y=Math.floor(map.height/2),i=y*map.width+x
+  assert.equal(map.z[0],0,'empty background must stay invalid')
+  assert.ok(Math.abs(map.z[i]-Math.hypot(.59-.02,.06,.84-1.36))<.004)
+  assert.ok(Math.abs(map.xyz[i*3+2]-.84)<.004)
+  const j=Math.floor(.35*map.height)*map.width+Math.floor(.24*map.width)
+  const point=map.xyz.slice(3*j,3*j+3)
+  assert.ok(Math.abs(point[2]-.865)<.001)
+  const distance=Math.hypot(...point.map((p,k)=>p-map.origin[k]))
+  assert.ok(map.z[j]>.5 && distance-map.z[j]>.005)
+})
