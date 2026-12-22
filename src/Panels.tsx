@@ -1,10 +1,10 @@
 import {Activity, BatteryFull, Box, Bot, Cable, CheckCircle2, ChevronRight, CircleAlert, Cpu, FileDown, Gauge, Lock, MonitorPlay, Move3d, Radio, Rotate3D, ShieldCheck, SlidersHorizontal, Wifi, X} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
 import {JointFeedback} from './JointFeedback'
-import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type Group} from './protocol'
+import {feedbackNames,fmt,fresh,type Status,type Entry,type Login,type LoginDefaults,type Group} from './protocol'
 
 export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoints,onShowJoints}:{
-  s:Status|null,host:string,demo:boolean,simulate:()=>void,diagnose:()=>void,
+  s:Status|null,host:string,demo:boolean,simulate?:()=>void,diagnose:()=>void,
   group:Group,selectGroup:(g:Group)=>void,showJoints:boolean,onShowJoints:(v:boolean)=>void
 }){
   const b=s?.data.feedback.bms
@@ -38,7 +38,7 @@ export function Device({s,host,demo,simulate,diagnose,group,selectGroup,showJoin
       <div className="system-end"><Radio/>遥控器<strong className="push">{s?.mode==null?'—':s.mode===5?'上位机 · 5':'模式 '+s.mode}</strong></div>
     </section>
     {s?<button className="panel alt-action" onClick={diagnose}><Cpu/>查看设备诊断<ChevronRight className="push"/></button>:
-      <button className="panel alt-action" onClick={simulate}><MonitorPlay/>模拟练习<ChevronRight className="push"/></button>}
+      <button className="panel alt-action" disabled={!simulate} onClick={simulate}><MonitorPlay/>模拟练习<ChevronRight className="push"/></button>}
   </aside>
 }
 
@@ -92,20 +92,32 @@ function Modal({title,close,children}:{title:string,close:()=>void,children:Reac
     {children}
   </dialog>
 }
-export function ConnectDialog({host,username,close,login}:{host:string,username:string,close:()=>void,login:(v:Login)=>void}){
+export function ConnectDialog({defaults,close,login}:{defaults:LoginDefaults,close:()=>void,login:(v:Login)=>void}){
+  const {host,username,bound,remember,error}=defaults
+  const firstField=useRef<HTMLInputElement>(null)
+  useEffect(()=>{firstField.current?.focus()},[])
   return <Modal title="连接机器人" close={close}>
-    <form onSubmit={e=>{
+    <form autoComplete="off" onSubmit={e=>{
       e.preventDefault()
+      if(error)return
       const fields=new FormData(e.currentTarget)
-      login({host:String(fields.get('host')).trim(),username:String(fields.get('username')).trim(),password:String(fields.get('password'))})
+      login({host:String(fields.get('host')).trim(),username:String(fields.get('username')).trim(),
+        password:String(fields.get('password')),remember:fields.has('remember')})
       e.currentTarget.reset()
     }}>
-      <div className="connection-hint"><Lock/>通过 SSH 连接 · 仅本次登录使用密码</div>
-      <label>机器人 IPv4 地址<input required name="host" defaultValue={host} placeholder="192.0.2.10"/></label>
-      <label>SSH 用户名<input required name="username" defaultValue={username} autoComplete="username"/></label>
-      <label>SSH 密码<input required disabled={!host} autoFocus name="password" type="password" autoComplete="off"/></label>
-      <p className="muted">{host?'通过已绑定的主机指纹确认机器人身份。':'未找到有效的 robot.json。请按使用说明配置主机指纹并重启应用，或先使用模拟练习。'}</p>
-      <button className="btn primary" type="submit" disabled={!host}>连接真机</button>
+      {error?<p className="connection-hint caution" role="alert">{error}</p>:
+        <div className="connection-hint"><Lock/>SSH 端口 22 · 密码仅用于本次登录</div>}
+      <fieldset disabled={!!error}>
+        <label>机器人 IPv4 地址<input required name="host" defaultValue={host} ref={host?null:firstField} placeholder="192.0.2.10"/></label>
+        <label>SSH 用户名<input required name="username" defaultValue={username} spellCheck={false}/></label>
+        <label>SSH 密码<input required ref={host?firstField:null} name="password" type="password" autoComplete="off"/></label>
+        <div className="check">
+          <input type="checkbox" id="remember" name="remember" defaultChecked={remember} aria-describedby="remember-hint"/>
+          <label htmlFor="remember">记住 IP 地址和用户名</label><small id="remember-hint">登录成功后生效</small>
+        </div>
+        {!error&&<p className="muted">{bound?'更改 IP 地址后仍会核对已绑定的主机指纹。':'首次连接时，请通过机器人本机或管理员核对完整的 Ed25519 指纹。确认匹配后才会发送密码。'}</p>}
+        <button className="btn primary" type="submit">连接真机</button>
+      </fieldset>
     </form>
   </Modal>
 }

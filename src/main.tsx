@@ -4,7 +4,7 @@ import {Activity, ChevronRight, ClipboardList, Gamepad2, OctagonPause, PlugZap, 
 import {Viewport} from './Viewport'
 import {Controls,bindings,type Tool} from './Controls'
 import {ConnectDialog,Device,Diagnostics,Logs} from './Panels'
-import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login} from './protocol'
+import {angular,speedLevels,directionNames,simulate,simulated,motionBusy,type Group,type Side,type Status,type Direction,type Command,type Entry,type Level,type Login,type LoginDefaults} from './protocol'
 import {version} from '../package.json'
 import './style.css'
 import './motion.css'
@@ -15,8 +15,8 @@ function App(){
   const [page,setPage]=useState(0)
   const [dialog,setDialog]=useState<'login'|null>(null)
   const [link,setLink]=useState<'offline'|'connecting'|'online'|'demo'>('offline')
-  const [host,setHost]=useState('')
-  const [username,setUsername]=useState('')
+  const [defaults,setDefaults]=useState<LoginDefaults|null>(null)
+  const [target,setTarget]=useState('')
   const [s,setStatus]=useState<Status|null>(null)
   const [tool,setTool]=useState<Tool>('底盘')
   const [group,setGroup]=useState<Group>('left')
@@ -123,13 +123,19 @@ function App(){
   },[pulse,log])
   useEffect(()=>{
     log('控制台就绪，等待连接机器人')
-    window.robot?.defaults().then(config=>{
-      if(config){setHost(config.host);setUsername(config.username)}
-    }).catch(()=>report('读取设备配置失败'))
+    function refreshDefaults(){
+      const fail=(error:string)=>setDefaults({host:'',username:'',bound:false,remember:true,error})
+      if(!window.robot)return fail('请在 R1 Console 桌面应用中连接真机。')
+      setDefaults(null)
+      window.robot.defaults().then(setDefaults).catch(()=>fail('读取设备配置失败，请检查本机文件权限并重启应用。'))
+    }
+    refreshDefaults()
     const remove=window.robot?.listen(msg=>{
       if(demo.current)return
       if(msg.type==='closed'){
         accept(null);resetControls();setLink('offline');setPending(false);requested.current=false;setDialog(null)
+        setTarget('')
+        refreshDefaults()
         const detail=msg.reason||'已断开连接'
         if(msg.reason)showCause(detail)
         log(detail,msg.reason?'error':'info')
@@ -155,7 +161,7 @@ function App(){
     // simulator also needs a tick to advance a running action.
     const timer=setInterval(()=>{if(armed.current&&(demo.current||held.current.id))pulse()},80)
     return ()=>{clearInterval(timer);remove?.()}
-  },[accept,log,report,resetControls,showCause,stop])
+  },[accept,log,resetControls,showCause,stop])
   function go(next:number){setPage(next)}
   useEffect(()=>{
     function keydown(e:KeyboardEvent){
@@ -178,9 +184,9 @@ function App(){
   },[press,release,dialog,stop])
   function login(opts:Login){
     setDialog(null)
-    if(!window.robot){report('请在 R1 Console 桌面应用中连接真机');return}
+    if(!window.robot||link!=='offline')return
     resetControls()
-    setHost(opts.host);setUsername(opts.username);setLink('connecting')
+    setTarget(opts.host);setLink('connecting')
     clearNotice()
     log('正在通过 SSH 连接机器人')
     window.robot.connect(opts)
@@ -240,7 +246,7 @@ function App(){
       <nav>{tabs.map(([label,Icon],i)=><button key={label} className={i===page?'active':''} onClick={()=>go(i)}><Icon/>{label}</button>)}</nav>
       <div className="connection">
         <span className={'indicator '+(practice||online?'good':'')}><i/>{practice?'模拟模式':online?(s?.data.ros.online?'真机在线':'等待反馈'):connecting?'连接中':'未连接'}</span>
-        {link==='offline'?<button className="btn primary" onClick={()=>setDialog('login')}><PlugZap/>连接机器人</button>:
+        {link==='offline'?<button className="btn primary" disabled={!defaults} onClick={()=>setDialog('login')}><PlugZap/>连接机器人</button>:
           <button className="btn" onClick={disconnect}>{connecting?<LoaderCircle className="spin"/>:practice?<Unplug/>:<Power/>}{practice?'退出模拟':connecting?'取消连接':'断开连接'}</button>}
         <button title="停止本机控制并请求制动，紧急情况请使用物理急停" disabled={!enabled&&!pending} className="btn danger" onClick={()=>stop()}><OctagonPause/>停止控制<kbd>Esc</kbd></button>
       </div>
@@ -248,7 +254,7 @@ function App(){
     {practice&&<div className="demo-banner">模拟练习 · 仅演示操作与数值变化，不连接真机</div>}
     <main>
       <div hidden={page!==0} className="workspace">
-        <Device s={s} host={host} demo={practice} simulate={startDemo} diagnose={()=>go(1)}
+        <Device s={s} host={target||defaults?.host||(defaults?.bound?'已绑定机器人':'')} demo={practice} simulate={connecting?undefined:startDemo} diagnose={()=>go(1)}
           group={group} selectGroup={setGroup} showJoints={showJoints} onShowJoints={setShowJoints}/>
         <Viewport status={s} online={online} pending={pending} visible={page===0} report={report} onBusy={setLoading}/>
         <Controls key={link} status={s} demo={practice} dir={dir} speed={speed} canEnable={canEnable}
@@ -267,7 +273,7 @@ function App(){
       <div>{cause&&<strong>{!online?'SSH 未连接或已断开':enabled?'SSH 在线 · 保持使能':'SSH 在线 · 当前只读'}</strong>}
         {cause||toast}</div>
       <button className="icon-btn" onClick={clearNotice} aria-label="关闭通知"><X/></button></div>}
-    {dialog==='login'&&<ConnectDialog host={host} username={username} close={()=>setDialog(null)} login={login}/>}
+    {dialog==='login'&&defaults&&<ConnectDialog defaults={defaults} close={()=>setDialog(null)} login={login}/>}
   </div>
 }
 createRoot(document.getElementById('root')!).render(<App/>)

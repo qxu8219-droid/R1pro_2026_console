@@ -38,7 +38,8 @@ function mockRobot(status) {
   status.data.ros.feedback_age_s.torso = .01
   const send = () => accept({...structuredClone(status),stamp:++status.stamp})
   window.robot = {
-    defaults:async()=>null,
+    defaults:async()=>structuredClone(window.fixture.defaults),
+    connect:({host,username,remember})=>{window.fixture.attempt={host,username,remember}},
     listen:f=>{accept=f;return ()=>{}},
     command:c=>commands.push(c),
     camera:async()=>null,
@@ -46,6 +47,7 @@ function mockRobot(status) {
     disconnect:()=>window.fixture.end(),
   }
   window.fixture = {
+    defaults:{host:'192.0.2.10',username:'operator',bound:true,remember:true},
     start(){send();timer=setInterval(send,90)},
     pause(){clearInterval(timer)},
     end(reason=''){clearInterval(timer);accept({type:'closed',reason})},
@@ -118,14 +120,46 @@ async function main(){
     const baseline=await stableFrame()
     const idle=baseline.area
     assert.ok(idle>100,'the initial model should be painted')
+    // Only the mock preload receives these fields. A failed attempt must not
+    // leak into either the device card or the next login form.
+    await click('连接机器人')
+    const host=page.locator('dialog [name=host]'), username=page.locator('dialog [name=username]')
+    const password=page.locator('dialog [name=password]'), remember=page.locator('dialog [name=remember]')
+    await host.fill('192.0.2.12')
+    await username.fill('guest')
+    await password.fill('test-only')
+    await remember.uncheck()
+    await click('连接真机')
+    await page.getByText('连接中',{exact:true}).waitFor()
+    assert.deepEqual(await page.evaluate(()=>window.fixture.attempt),{host:'192.0.2.12',username:'guest',remember:false})
+    assert.ok(await page.getByRole('button',{name:'模拟练习'}).isDisabled())
+    await page.evaluate(()=>window.fixture.end('SSH 认证失败'))
+    await page.locator('.address').filter({hasText:'192.0.2.10'}).waitFor()
+    await click('连接机器人')
+    assert.equal(await host.inputValue(),'192.0.2.10')
+    assert.equal(await username.inputValue(),'operator')
+    assert.equal(await password.inputValue(),'')
+    assert.ok(await remember.isChecked())
+    await password.fill('test-only')
+    await click('连接真机')
     await page.evaluate(()=>window.fixture.start())
     await waitRequest(1)
+    await page.getByText('只读',{exact:true}).waitFor()
     assert.ok(await page.locator('.enable-zone button').isDisabled())
     await click('相机画面')
     assert.ok(await page.locator('.enable-zone button').isDisabled())
     await click('三维视图')
-    await page.evaluate(()=>window.fixture.end())
+    await page.evaluate(()=>{
+      window.fixture.defaults.error='请修复 robot.json 并重启'
+      window.fixture.end()
+    })
     await badge('外观示意')
+    await click('连接机器人')
+    await page.locator('dialog [role=alert]').filter({hasText:'请修复 robot.json 并重启'}).waitFor()
+    assert.ok(await password.isDisabled())
+    assert.ok(await page.getByRole('button',{name:'连接真机'}).isDisabled())
+    await page.keyboard.press('Escape')
+    await page.evaluate(()=>{delete window.fixture.defaults.error})
     await page.evaluate(()=>window.fixture.start())
     await waitRequest(2)
     await page.evaluate(()=>window.fixture.load(0))
