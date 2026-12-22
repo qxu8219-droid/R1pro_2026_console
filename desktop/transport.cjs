@@ -66,8 +66,10 @@ function parseModel(bytes) {
 }
 
 class RobotSession {
-  constructor(send, done, trustedPin) {
+  constructor(send, done, trustedPin, {confirm, onLogin} = {}) {
     this.trustedPin = trustedPin
+    this.confirm = confirm
+    this.onLogin = onLogin
     this.send = send
     this.done = done
     this.client = new Client()
@@ -75,13 +77,56 @@ class RobotSession {
     this.stamp = -1
     this.enabled = false
   }
-  start({host, username, password}) {
-    if (!validPin(this.trustedPin)) return this.close('请先配置有效的 robot.json 并重启应用')
-    if (!validLogin(host, username) || typeof password !== 'string' || !password.length || password.length > 1024)
+  start({host, username, password, remember = true}) {
+    // Only an explicitly missing profile can enter the native confirmation flow.
+    const first = this.trustedPin === null && typeof this.confirm === 'function' && typeof this.onLogin === 'function'
+    if (!first && !validPin(this.trustedPin)) return this.close('设备配置无效，请修复后重启应用')
+    if (!validLogin(host, username) || typeof remember !== 'boolean' ||
+        typeof password !== 'string' || !password.length || password.length > 1024)
       return this.close('请检查 IPv4 地址、用户名和密码')
-    let mismatch = false
+    let failure, verifiedPin
+    // ssh2 waits for verify() before it starts authentication. Never return
+    // a Promise from hostVerifier: ssh2 would treat it as a truthy decision.
+    const hostVerifier = (key, verify) => {
+      if (this.closed) return false
+      const pin = fingerprint(key)
+      const expected = verifiedPin || this.trustedPin
+      if (expected) {
+        if (pin !== expected) {
+          failure = 'SSH 主机指纹不匹配，已拒绝连接。请联系管理员重新核实设备身份，原绑定未更改'
+          return false
+        }
+        verifiedPin = pin
+        return true
+      }
+      this.prompt = new AbortController()
+      this.watch(120000)
+      this.confirm(host, pin, this.prompt.signal).then(accepted => {
+        if (this.closed) return
+        this.prompt = null
+        if (accepted !== true) {
+          failure = '已取消核验，未绑定机器人'
+          return verify(false)
+        }
+        verifiedPin = pin
+        this.watch(16000)
+        verify(true)
+      }).catch(() => this.close('无法核验机器人身份，已取消连接'))
+    }
+    const authHandler = () => {
+      if (this.closed || failure || !verifiedPin || !password) return false
+      const auth = {type:'password', username, password}
+      password = undefined
+      return auth
+    }
     this.client.once('ready', () => {
       if (this.closed) return
+      if (!verifiedPin) return this.close('未核验机器人身份，已拒绝连接')
+      try {
+        this.onLogin?.({host, username, pin:verifiedPin, remember})
+      } catch {
+        return this.close('无法保存设备绑定或登录偏好，已断开。请检查用户配置和写入权限后重启应用')
+      }
       this.client.setNoDelay(true)
       this.send({type:'event', level:'info', message:'SSH 已连接，正在读取本体反馈'})
       this.client.exec(commandFor('guard'), (err, stream) => {
@@ -116,14 +161,17 @@ class RobotSession {
         stream.on('close', () => this.close('远端进程退出，请检查 ROS 2 和星海图 SDK'))
       })
     }).on('error', err => {
-      this.close(mismatch ? 'SSH 主机指纹不匹配，已拒绝连接。请核对机器人身份' :
-        err.level === 'client-authentication' ? 'SSH 认证失败，请检查用户名和密码' : 'SSH 连接失败，请检查网络和机器人地址')
+      if (failure) return this.close(failure)
+      if (err.level === 'handshake' && err.message.includes('no matching host key format'))
+        return this.close('设备未提供 Ed25519 主机密钥，已拒绝连接。请联系管理员核实设备身份')
+      this.close(err.level === 'client-authentication' ?
+        'SSH 认证失败，请检查用户名和密码' : 'SSH 连接失败，请检查网络和机器人地址')
     }).on('close', () => this.close('SSH 已断开'))
     this.watch(16000)
     try {
-      this.client.connect({host, port:22, username, password, algorithms:{serverHostKey:['ssh-ed25519']},
-        readyTimeout:12000, keepaliveInterval:3000, keepaliveCountMax:2,
-        hostVerifier: key => { mismatch = fingerprint(key) !== this.trustedPin; return !mismatch }})
+      this.client.connect({host, port:22, username, hostVerifier, authHandler,
+        algorithms:{serverHostKey:['ssh-ed25519']}, readyTimeout:first ? 0 : 12000,
+        keepaliveInterval:3000, keepaliveCountMax:2})
     } catch { this.close('无法建立 SSH 连接') }
   }
   watch(ms) {
@@ -147,6 +195,7 @@ class RobotSession {
     this.stopCamera()
     this.closed = true
     clearTimeout(this.timer)
+    this.prompt?.abort()
     // Ending the session sends nothing to the robot. It keeps its last command.
     this.stream?.end()
     this.done(reason || '已断开连接')

@@ -67,6 +67,7 @@ main{width:100%;max-width:2050px;margin:auto;padding:var(--gap) clamp(18px,1.85v
 .system-end{min-height:20px;font-weight:400}
 .systems .split-line{margin:16px 0}
 .alt-action{width:100%;padding:16px var(--pad);font-size:14px;font-weight:550;gap:10px;color:var(--blue)}.alt-action svg:last-child{color:#8595ad}
+.alt-action:disabled{color:var(--gray)}
 .mobile-connect{display:none}
 .stage{overflow:hidden;position:relative}
 .stage-header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);height:65px;padding:0 20px;flex:none}
@@ -145,6 +146,8 @@ th{font-weight:550;color:var(--gray);background:#f6f8fb}th:first-child,td:first-
 .no-events{height:200px;color:var(--gray)}
 dialog{border:none;border-radius:17px;color:#1c304b;box-shadow:0 16px 72px #0b1d4530;padding:26px 28px 28px;width:440px;max-width:90vw}
 dialog::backdrop{background:#19263b60;backdrop-filter:blur(3px)}dialog h2{font-size:19px}dialog label{display:block;font-size:13px;font-weight:500;margin-bottom:17px}
+dialog fieldset{border:none;padding:0;margin:0;min-width:0}dialog .connection-hint{overflow-wrap:anywhere}
+dialog .check label{margin:0}dialog .check small{color:var(--gray);font-size:12px}
 dialog input:not([type=checkbox]){display:block;background:white;border:1px solid #d4ddea;border-radius:7px;padding:9px 12px;width:100%;margin-top:7px;font-size:15px}
 input[type=checkbox]{accent-color:var(--blue);height:16px;width:16px;margin:0}
 dialog .btn{height:42px}dialog form .btn{margin-top:20px;width:100%}.connection-hint svg{width:15px;height:15px}

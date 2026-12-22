@@ -5,7 +5,9 @@ export type Direction = 'forward'|'back'|'left'|'right'|'turn_left'|'turn_right'
 export type Level = 'info'|'error'|'warn'
 export type Entry = {level:Level, message:string, time:string}
 export type ModelData = {urdf:string, meshes:Record<string,Uint8Array>}
-export type Login = {host:string, username:string, password:string}
+type LoginFields = {host:string, username:string, remember:boolean}
+export type Login = LoginFields & {password:string}
+export type LoginDefaults = LoginFields & {bound:boolean, error?:string}
 export type Group = Side|'torso'
 export type Axis = 'x'|'y'|'z'
 export type Translation = Exclude<Direction,'turn_left'|'turn_right'|'stop'>
@@ -45,7 +47,7 @@ export type Status = {
 export type Notice = Status | {type:'closed',reason:string} | {type:'event',level:Level,message:string,code?:'native_stop'}
 declare global {
   interface Window { robot?: {
-    defaults:()=>Promise<Pick<Login,'host'|'username'>|null>,
+    defaults:()=>Promise<LoginDefaults>,
     connect:(options:Login)=>void, disconnect:()=>void, command:(cmd:Command)=>void,
     camera:(id:string)=>Promise<string|null>, model:()=>Promise<ModelData>,listen:(fn:(msg:Notice)=>void)=>()=>void
   } }
