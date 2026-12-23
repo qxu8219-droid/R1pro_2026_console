@@ -1,7 +1,7 @@
 {
   "name": "galaxea-console",
   "productName": "R1 Console",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "R1 Pro 2026 operator console",
   "author": "R1 Console Team",
   "private": true,
