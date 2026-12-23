@@ -2,7 +2,7 @@
 
 适配星海图 R1 Pro 2026 的独立桌面控制台。本版仅经离线验证。**控制台不提供自动停控。失焦、切页和断开连接都不能用来停车。真机运动和物理制动尚未验收。** 使用前请阅读[操作卡](docs/操作卡.md)。
 
-[v2.0.0 发布说明](docs/releases/v2.0.0.md) · [第二版 v1.1.0](docs/releases/v1.1.0.md) · [首版 v1.0](docs/releases/v1.0.md) · [操作卡](docs/操作卡.md) · [开发与发布规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+[v2.1.0 发布说明](docs/releases/v2.1.0.md) · [v2.0.0](docs/releases/v2.0.0.md) · [v1.1.0](docs/releases/v1.1.0.md) · [首版 v1.0](docs/releases/v1.0.md) · [操作卡](docs/操作卡.md) · [开发与发布规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
 ![R1 Console 离线模拟界面](docs/simulator.png)
 
@@ -26,12 +26,12 @@
 若 Ubuntu 不支持 FUSE 挂载，可以在 AppImage 文件所在目录使用解包运行模式。
 
 ```bash
-APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-2.0.0-linux-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-2.1.0-linux-x86_64.AppImage
 ```
 
 ## 配置设备
 
-当前开发版可直接在 **连接机器人** 中首次绑定，无需创建 `robot.json` 或重启。已有有效配置可继续使用。已发布的 v2.0.0 安装包仍需[手动配置](#旧配置与存放位置)。
+从 v2.1.0 起，可直接在 **连接机器人** 中首次绑定，无需创建 `robot.json` 或重启。已有有效配置可继续使用。v2.0.0 仍需[手动配置](#旧配置与存放位置)。
 
 ### 首次绑定
 
@@ -46,6 +46,8 @@ APPIMAGE_EXTRACT_AND_RUN=1 ./R1-Console-2.0.0-linux-x86_64.AppImage
 源码开发时优先读取 `configs/local/robot.json`，其次读取用户设置目录中的 `robot.json`。安装版只在用户设置目录查找。未找到 `robot.json` 时，应用会读取用户设置目录中的 `binding.local.json`。两者都缺失时才提示首次核验。
 
 **配置无效时无法连接。** 应用不会自动改用其他配置或重新绑定。请按提示检查文件格式、权限和指纹，修复后重启。
+
+首次在界面保存绑定需要用户设置目录可写且支持硬链接。保存失败时，应用会断开连接，不启动机器人端程序。若所在文件系统不支持硬链接，可请管理员按下方说明手动配置 `robot.json`。
 
 | 系统 | 用户设置目录 |
 | --- | --- |
